@@ -14,7 +14,7 @@ from frappe.utils import format_datetime, get_datetime, get_url_to_form, now_dat
 
 from frappe_slack_connector.helpers.str_utils import escape_slack_text
 
-# Slack caps a section's text at 3000 characters and a header's at 150
+# A long body is cut so one email does not flood the thread; Slack caps a header at 150 characters
 BODY_LIMIT = 2900
 HEADER_LIMIT = 150
 MAX_PARTICIPANTS = 10
@@ -52,6 +52,10 @@ def _rich_text(text: str, bold: bool = False) -> dict:
     if bold:
         element["style"] = {"bold": True}
     return element
+
+
+def _rich_text_block(elements: list[dict]) -> dict:
+    return {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]}
 
 
 def _body(email) -> str:
@@ -133,10 +137,9 @@ def reply_blocks(email, now: datetime | None = None) -> list[dict]:
     header = [_rich_text(_sender_name(email), bold=True)]
     if _is_old(email, now or now_datetime()):
         header.append(_rich_text(SEPARATOR + format_datetime(email.date_and_time, DATE_FORMAT)))
-    blocks = [
-        {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": header}]},
-        {"type": "section", "text": _plain(_body(email))},
-    ]
+    # The body is rich text too: Slack shows a plain_text section as one run-on
+    # paragraph, while a rich-text element keeps the email's line breaks
+    blocks = [_rich_text_block(header), _rich_text_block([_rich_text(_body(email))])]
     names = _attachment_names(email)
     if names:
         blocks.append({"type": "context", "elements": [_plain(f"Attachments: {_listed(names, MAX_ATTACHMENT_NAMES)}")]})

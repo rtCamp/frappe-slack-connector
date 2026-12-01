@@ -98,11 +98,26 @@ def _header_text(blocks):
     return "".join(element["text"] for element in _header(blocks))
 
 
+def _body(blocks):
+    """The text of a reply's second block: the email body, as one literal rich-text element."""
+    block = blocks[1]
+    assert block["type"] == "rich_text", block
+    (section,) = block["elements"]
+    (element,) = section["elements"]
+    assert element.keys() == {"type", "text"} and element["type"] == "text", element
+    return element["text"]
+
+
 class TestReplyBlocks(IntegrationTestCase):
     def test_fresh_email_shows_the_name_alone(self):
         blocks = reply_blocks(_email(), now=NOW)
         self.assertEqual(_header(blocks), [{"type": "text", "text": "Ann Lee", "style": {"bold": True}}])
-        self.assertIn("Hello there", _texts(blocks, "plain_text"))
+        self.assertEqual(_body(blocks), "Hello there")
+
+    def test_body_keeps_its_line_breaks(self):
+        """Slack shows a plain_text section as one run-on paragraph; rich text keeps the email's lines."""
+        body = "Hi Bob,\n\nTwo points:\n- first\n- second\n\nAnn"
+        self.assertEqual(_body(reply_blocks(_email(plain_content=f"\n{body}\n"), now=NOW)), body)
 
     def test_email_older_than_an_hour_shows_its_date(self):
         blocks = reply_blocks(_email(date_and_time="2026-01-03 17:58:00"), now=NOW)
@@ -126,7 +141,7 @@ class TestReplyBlocks(IntegrationTestCase):
         hostile = "<!channel> <@U123> *bold* :tada: <https://evil.example|click>"
         blocks = reply_blocks(_email(sender_full_name=hostile, plain_content=hostile), now=NOW)
         self.assertEqual(_header(blocks), [{"type": "text", "text": hostile, "style": {"bold": True}}])
-        self.assertIn(hostile, _texts(blocks, "plain_text"))
+        self.assertEqual(_body(blocks), hostile)
         self.assertNotIn("mrkdwn", json.dumps(blocks))
         self.assertNotIn("<!channel>", reply_text(_email(sender_full_name=hostile, plain_content=hostile)))
 
@@ -134,14 +149,14 @@ class TestReplyBlocks(IntegrationTestCase):
         """An HTML-only email has no plain text; Slack rejects an empty text object."""
         for empty in (None, "", "   \n"):
             with self.subTest(body=empty):
-                self.assertIn("(no text)", _texts(reply_blocks(_email(plain_content=empty), now=NOW), "plain_text"))
+                self.assertEqual(_body(reply_blocks(_email(plain_content=empty), now=NOW)), "(no text)")
 
     def test_missing_sender_and_date(self):
         blocks = reply_blocks(_email(sender=None, sender_full_name=None, date_and_time=None), now=NOW)
         self.assertEqual(_header_text(blocks), "Unknown sender")
 
     def test_long_body_is_cut(self):
-        body = _texts(reply_blocks(_email(plain_content="x" * 5000), now=NOW), "plain_text")[0]
+        body = _body(reply_blocks(_email(plain_content="x" * 5000), now=NOW))
         self.assertTrue(body.endswith("… (continued in the ERP)"))
         self.assertLessEqual(len(body), 3000)
 

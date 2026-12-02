@@ -92,6 +92,10 @@ class TestPostMissing(_JobTestCase):
         self.assertEqual([c.kwargs["text"] for c in calls[1:]], [f"Sender {n}: Body {n}" for n in (1, 2, 3)])
         self.assertEqual(_posted_keys(mirror.name), [f"fsc-job-first-m{n}" for n in (1, 2, 3)])
         self.assertEqual(
+            [row.email_key for row in frappe.get_doc(MIRROR, mirror.name).messages],
+            [f"fsc-job-first-m{n}" for n in (1, 2, 3)],
+        )
+        self.assertEqual(
             frappe.get_all(MIRROR_MESSAGE, filters={"parent": mirror.name}, order_by="idx", pluck="slack_ts"),
             ["1700000000.000002", "1700000000.000003", "1700000000.000004"],
         )
@@ -175,8 +179,9 @@ class TestPostMissing(_JobTestCase):
         self.commit.side_effect = lambda: order.append("commit")
         self.client.chat_postMessage.side_effect = lambda **kwargs: order.append("post") or {"ok": True, "ts": "9.2"}
         post_missing(mirror.name)
-        # per email: a commit to start afresh, the post, the commit that records it
-        self.assertEqual(order, ["commit", "post", "commit"] * 2)
+        # per email: a commit to start afresh, the post, the commit that records it;
+        # then one more to look at the mirror afresh before the run ends
+        self.assertEqual(order, ["commit", "post", "commit"] * 2 + ["commit"])
 
     def test_email_that_syncs_during_a_run_is_posted_by_that_run(self):
         thread = make_test_thread("fsc-job-pickup", emails=1)
@@ -246,7 +251,140 @@ class TestPostMissing(_JobTestCase):
         self.client.chat_postMessage.side_effect = post
         post_missing(mirror.name)
         self.assertEqual(_posted_keys(mirror.name), ["fsc-job-switch-m1"])
-        self.assertEqual(_state(mirror.name).status, "Active")
+        state = _state(mirror.name)
+        self.assertEqual((state.status, state.retry_count), ("Active", 1))
+        self.assertEqual(state.last_error, "Mirroring was switched off before every email was posted.")
+
+    def test_mirror_cut_short_by_the_switch_catches_up_once_it_is_on_again(self):
+        """Nothing else would run it again: Retry and Start both refuse an Active mirror."""
+        thread = make_test_thread("fsc-job-switch-back", emails=3)
+        mirror = make_test_mirror(thread.name)
+
+        def post(**kwargs):
+            if "thread_ts" in kwargs and not _posted_keys(mirror.name):
+                set_mirroring(False)
+            return {"ok": True, "ts": f"5.{len(self.calls())}"}
+
+        self.client.chat_postMessage.side_effect = post
+        post_missing(mirror.name)
+        with patch(f"{JOB}.enqueue_post") as enqueue:
+            retry_pending()  # still off: nothing is queued, no retry is used up
+            enqueue.assert_not_called()
+            set_mirroring(True)
+            retry_pending()
+            self.assertIn(mirror.name, [c.args[0] for c in enqueue.call_args_list])
+        post_missing(mirror.name, scheduled=True)
+        self.assertEqual(_posted_keys(mirror.name), [f"fsc-job-switch-back-m{n}" for n in (1, 2, 3)])
+        state = _state(mirror.name)
+        self.assertEqual((state.status, state.retry_count, state.last_error or ""), ("Active", 0, ""))
+
+    def test_switch_turned_off_during_the_channel_check_holds_back_the_parent_and_is_left_for_later(self):
+        thread = make_test_thread("fsc-job-switch-check", emails=1)
+        mirror = make_test_mirror(thread.name)
+
+        def info(**kwargs):
+            set_mirroring(False)
+            return channel_info()
+
+        self.client.conversations_info.side_effect = info
+        post_missing(mirror.name)
+        self.client.chat_postMessage.assert_not_called()
+        state = _state(mirror.name)
+        self.assertEqual((state.status, state.retry_count, state.thread_ts), ("Active", 1, None))
+
+    def test_stop_during_a_run_is_not_left_for_the_retry_schedule(self):
+        thread = make_test_thread("fsc-job-stop-clean", emails=2)
+        mirror = make_test_mirror(thread.name)
+
+        def post(**kwargs):
+            if "thread_ts" in kwargs:
+                frappe.db.set_value(MIRROR, mirror.name, "status", "Stopped")
+            return {"ok": True, "ts": "2.2"}
+
+        self.client.chat_postMessage.side_effect = post
+        post_missing(mirror.name)
+        state = _state(mirror.name)
+        self.assertEqual((state.status, state.retry_count, state.last_error or ""), ("Stopped", 0, ""))
+
+    def test_stop_during_the_parent_post_still_stores_its_ts(self):
+        """The parent message is in Slack: Send again must be able to continue that thread, not start another."""
+        thread = make_test_thread("fsc-job-stop-parent", emails=2)
+        mirror = make_test_mirror(thread.name)
+
+        def post(**kwargs):
+            frappe.db.set_value(MIRROR, mirror.name, "status", "Stopped")
+            return {"ok": True, "ts": "4.4"}
+
+        self.client.chat_postMessage.side_effect = post
+        post_missing(mirror.name)
+        state = _state(mirror.name)
+        self.assertEqual((state.status, state.thread_ts), ("Stopped", "4.4"))
+        self.assertEqual(_posted_keys(mirror.name), [])
+
+    def test_mirror_already_waiting_for_a_retry_keeps_its_count_when_the_switch_cuts_it_short(self):
+        thread = make_test_thread("fsc-job-switch-keep", emails=2)
+        mirror = make_test_mirror(thread.name, thread_ts="3.3", retry_count=3, last_error="Slack error: internal_error")
+
+        def post(**kwargs):
+            set_mirroring(False)
+            return {"ok": True, "ts": "3.4"}
+
+        self.client.chat_postMessage.side_effect = post
+        post_missing(mirror.name, scheduled=True)
+        state = _state(mirror.name)
+        self.assertEqual((state.retry_count, state.last_error), (3, "Slack error: internal_error"))
+
+    def test_success_clears_a_retry_count_left_without_an_error_text_and_the_reverse(self):
+        thread = make_test_thread("fsc-job-clear", emails=0)
+        for left in ({"retry_count": 2, "last_error": ""}, {"retry_count": 0, "last_error": "old"}):
+            with self.subTest(left=left):
+                mirror = make_test_mirror(thread.name, thread_ts="2.9", **left)
+                post_missing(mirror.name)
+                state = _state(mirror.name)
+                self.assertEqual((state.retry_count, state.last_error or ""), (0, ""))
+
+    def test_parent_ts_is_written_right_after_a_commit(self):
+        """
+        Under snapshot isolation a row changed since this transaction first read it cannot be
+        written. The parent post can take seconds, so its ts is stored in a transaction of its
+        own: losing it would make the next run post a second parent message.
+        """
+        thread = make_test_thread("fsc-job-parent-ts", emails=0)
+        mirror = make_test_mirror(thread.name)
+        order = []
+        real_set_value = frappe.db.set_value
+
+        def set_value(doctype, name, field, *args, **kwargs):
+            if doctype == MIRROR and (field == "thread_ts" or (isinstance(field, dict) and "thread_ts" in field)):
+                order.append("write thread_ts")
+            return real_set_value(doctype, name, field, *args, **kwargs)
+
+        self.commit.side_effect = lambda: order.append("commit")
+        self.client.chat_postMessage.side_effect = lambda **kwargs: order.append("post") or {"ok": True, "ts": "7.1"}
+        with patch(f"{JOB}.frappe.db.set_value", side_effect=set_value):
+            post_missing(mirror.name)
+        at = order.index("write thread_ts")
+        self.assertEqual(order[at - 2 : at + 2], ["post", "commit", "write thread_ts", "commit"])
+        self.assertEqual(_state(mirror.name).thread_ts, "7.1")
+
+    def test_note_left_by_a_run_that_gave_up_waiting_is_cleared_by_the_run_it_waited_for(self):
+        """The waiting run timed out and marked the mirror while this one was posting; this one succeeded."""
+        thread = make_test_thread("fsc-job-waiter", emails=2)
+        mirror = make_test_mirror(thread.name)
+
+        def post(**kwargs):
+            frappe.db.set_value(
+                MIRROR,
+                mirror.name,
+                {"retry_count": 1, "last_error": "Timed out waiting for an earlier run of this mirror."},
+            )
+            return {"ok": True, "ts": f"6.{len(self.calls())}"}
+
+        self.client.chat_postMessage.side_effect = post
+        post_missing(mirror.name)
+        state = _state(mirror.name)
+        self.assertEqual((state.status, state.retry_count, state.last_error or ""), ("Active", 0, ""))
+        self.assertEqual(len(_posted_keys(mirror.name)), 2)
 
     def test_fallback_text_is_sent_unparsed(self):
         """The fallback text carries email text too: without parse="none" Slack turns a bare URL in it into a link."""
@@ -340,7 +478,10 @@ class TestFailures(_JobTestCase):
         self.client.chat_postMessage.assert_not_called()
         state = _state(mirror.name)
         self.assertEqual(state.status, "Failed")
-        self.assertIn("shared with another organisation", state.last_error)
+        self.assertEqual(
+            state.last_error,
+            "Slack channel #test-fsc is shared with another organisation. Email threads cannot be mirrored there.",
+        )
 
     def test_deleted_thread_fails_the_mirror(self):
         mirror = make_test_mirror("fsc-job-gone")
@@ -411,12 +552,41 @@ class TestFailures(_JobTestCase):
             finally:
                 held.pop()
 
+        real_set_value = frappe.db.set_value
+
+        def set_value(doctype, *args, **kwargs):
+            if doctype == MIRROR:
+                seen.append(bool(held))
+            return real_set_value(doctype, *args, **kwargs)
+
         self.client.chat_postMessage.side_effect = api_error("internal_error")
-        self.generate_error_log.side_effect = lambda *args, **kwargs: seen.append(bool(held))
-        with patch(f"{JOB}.job_lock", lock):
+        with patch(f"{JOB}.job_lock", lock), patch(f"{JOB}.frappe.db.set_value", side_effect=set_value):
             post_missing(mirror.name)
-        self.assertEqual(seen, [True])
+        self.assertEqual(seen, [True])  # the one write of this run: the failure
         self.assertEqual(_state(mirror.name).retry_count, 1)
+
+    def test_lock_that_fails_to_release_does_not_count_the_failure_twice(self):
+        thread = make_test_thread("fsc-job-release", emails=1)
+        mirror = make_test_mirror(thread.name, retry_count=1)
+
+        @contextlib.contextmanager
+        def lock(name, timeout):
+            yield
+            raise OSError("could not release the lock")
+
+        self.client.chat_postMessage.side_effect = api_error("internal_error")
+        with patch(f"{JOB}.job_lock", lock):
+            post_missing(mirror.name, scheduled=True)
+        state = _state(mirror.name)
+        self.assertEqual((state.retry_count, state.last_error), (2, "Slack error: internal_error"))
+
+    def test_never_raises_even_when_the_rollback_fails(self):
+        thread = make_test_thread("fsc-job-norollback", emails=1)
+        mirror = make_test_mirror(thread.name)
+        self.client.chat_postMessage.side_effect = api_error("internal_error")
+        self.rollback.side_effect = RuntimeError("connection lost")
+        post_missing(mirror.name)  # must not raise
+        self.assertEqual(self.generate_error_log.call_args.args[0], "Gmail thread mirror: could not record a failure")
 
 
 @requires_gmail_thread
@@ -460,6 +630,31 @@ class TestRetryPending(_JobTestCase):
         enqueue.assert_called_once_with(
             f"{JOB}.post_missing", queue="long", mirror="SLACK-MIRROR-00001", scheduled=True
         )
+
+    def test_queue_failure_in_the_after_commit_callback_is_recorded_and_spares_the_callbacks_after_it(self):
+        mirror = make_test_mirror("fsc-queue-down-later")
+        callbacks = type(frappe.db.after_commit)()  # a real callback queue, holding only this test's callbacks
+        ran = []
+        with (
+            patch.object(frappe.db, "after_commit", callbacks),
+            patch(f"{JOB}.frappe.enqueue", side_effect=ConnectionError("queue is down")),
+        ):
+            enqueue_post(mirror.name, after_commit=True)
+            callbacks.add(lambda: ran.append("the callback queued after ours"))
+            self.assertEqual(_state(mirror.name).retry_count, 0)  # nothing happens before the commit
+            callbacks.run()
+        state = _state(mirror.name)
+        self.assertEqual((state.status, state.retry_count, state.last_error), ("Active", 1, "queue is down"))
+        self.assertEqual(ran, ["the callback queued after ours"])
+        self.rollback.assert_not_called()
+
+    def test_queue_failure_does_not_use_up_the_retry_budget(self):
+        """It says nothing about Slack; only failed runs of the retry schedule count."""
+        mirror = make_test_mirror("fsc-queue-budget", retry_count=MAX_RETRIES - 1)
+        with patch(f"{JOB}.frappe.enqueue", side_effect=ConnectionError("queue is down")):
+            enqueue_post(mirror.name, scheduled=True)
+        state = _state(mirror.name)
+        self.assertEqual((state.status, state.retry_count), ("Active", MAX_RETRIES - 1))
 
     def test_mirror_whose_run_could_not_be_queued_is_left_to_the_retry_schedule(self):
         """Without a queued run or a recorded failure the mirror would sit idle until the next email."""

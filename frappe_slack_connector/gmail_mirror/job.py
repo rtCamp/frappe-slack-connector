@@ -42,6 +42,7 @@ ERROR_TEXT_LIMIT = 500
 # The fallback text of a message carries email text. Slack shows it in notifications, not in
 # the channel, where the blocks are shown. Without parse="none" a bare URL in it becomes a link
 UNPARSED = {"mrkdwn": False, "parse": "none", "unfurl_links": False, "unfurl_media": False}
+SWITCHED_OFF_TEXT = "Mirroring was switched off before every email was posted."
 
 
 class MirrorCannotContinue(Exception):
@@ -84,6 +85,7 @@ def post_missing(mirror: str, scheduled: bool = False) -> None:
     """
     if not is_enabled():
         return
+    recorded = False
     try:
         with job_lock(f"gmail_mirror_{mirror}", LOCK_TIMEOUT):
             try:
@@ -91,16 +93,20 @@ def post_missing(mirror: str, scheduled: bool = False) -> None:
             except Exception as exc:
                 # Before the lock is released: once it is free a later run may succeed,
                 # and a failure written after that would overwrite its result
+                recorded = True
                 _fail(mirror, exc, scheduled)
     except Exception as exc:
-        # The lock itself: the wait for an earlier run of this mirror timed out
-        _fail(mirror, exc, scheduled)
+        # The lock itself: it could not be taken (the wait for an earlier run timed out)
+        # or released. A failure of the run was recorded above and is not counted again
+        if not recorded:
+            _fail(mirror, exc, scheduled)
 
 
 def _fail(mirror: str, exc: Exception, scheduled: bool, rollback: bool = True) -> None:
-    if rollback:
-        frappe.db.rollback()
+    """Record a failed run on the mirror. Never raises: what cannot be recorded is logged."""
     try:
+        if rollback:
+            frappe.db.rollback()
         _record_failure(mirror, exc, scheduled)
     except Exception as record_exc:
         generate_error_log("Gmail thread mirror: could not record a failure", exception=record_exc)
@@ -129,7 +135,7 @@ def _post_missing(mirror: str) -> None:
     if not thread_ts:
         # The channel check above may have waited out a rate limit
         if not _may_post(mirror):
-            return
+            return _leave_for_later(mirror)
         response = client.chat_postMessage(
             channel=state.channel_id,
             text=parent_text(doc),
@@ -137,8 +143,8 @@ def _post_missing(mirror: str) -> None:
             **UNPARSED,
         )
         thread_ts = response["ts"]
-        frappe.db.set_value(MIRROR, mirror, "thread_ts", thread_ts, update_modified=False)
-        frappe.db.commit()  # nosemgrep
+        # Must not be lost: without it the next run would post a second parent message
+        _write(mirror, {"thread_ts": thread_ts})
 
     posted_in_this_run = False
     while True:
@@ -151,7 +157,7 @@ def _post_missing(mirror: str) -> None:
                 time.sleep(POST_INTERVAL_SECONDS)
             # Stop may have been pressed since the last post, the pause included
             if not _may_post(mirror):
-                return
+                return _leave_for_later(mirror)
             response = client.chat_postMessage(
                 channel=state.channel_id,
                 thread_ts=thread_ts,
@@ -177,9 +183,36 @@ def _post_missing(mirror: str) -> None:
         # Emails that synced while this run was posting
         doc = frappe.get_doc("Gmail Thread", state.gmail_thread)
 
-    if cint(state.retry_count) or state.last_error:
-        frappe.db.set_value(MIRROR, mirror, {"retry_count": 0, "last_error": ""}, update_modified=False)
-        frappe.db.commit()  # nosemgrep
+    # Everything is posted. Looked at afresh, not as read when the run began: a run that
+    # gave up waiting for this one may have marked the mirror meanwhile
+    frappe.db.commit()  # nosemgrep
+    now = frappe.db.get_value(MIRROR, mirror, ["retry_count", "last_error"], as_dict=True)
+    if now and (cint(now.retry_count) or now.last_error):
+        _write(mirror, {"retry_count": 0, "last_error": ""}, while_active=True)
+
+
+def _write(mirror: str, values: dict, while_active: bool = False) -> None:
+    """
+    Change the mirror in a transaction that has read nothing before. With snapshot
+    isolation the database refuses to write a row that someone else changed after this
+    transaction first read it, and a run reads the mirror long before it writes it.
+    """
+    frappe.db.commit()  # nosemgrep
+    target = {"name": mirror, "status": "Active"} if while_active else mirror
+    frappe.db.set_value(MIRROR, target, values, update_modified=False)
+    frappe.db.commit()  # nosemgrep
+
+
+def _leave_for_later(mirror: str) -> None:
+    """
+    The run stops early. After a Stop nothing is left to do. After the feature was
+    switched off the mirror is still Active with emails unposted, and nothing would run
+    it again when the feature comes back (Start and Retry refuse an Active mirror), so it
+    is marked for the retry schedule, which does nothing while the feature is off.
+    """
+    state = frappe.db.get_value(MIRROR, mirror, ["status", "retry_count"], as_dict=True)
+    if state and state.status == "Active" and not cint(state.retry_count):
+        _write(mirror, {"retry_count": 1, "last_error": SWITCHED_OFF_TEXT}, while_active=True)
 
 
 def _may_post(mirror: str) -> bool:
@@ -199,7 +232,11 @@ def _record_failure(mirror: str, exc: Exception, scheduled: bool) -> None:
     a run that waited too long for the lock, since the run holding it is alive.
     """
     generate_error_log("Gmail thread mirror: posting to Slack failed", message=f"Mirror {mirror}", exception=exc)
-    state = frappe.db.get_value(MIRROR, mirror, ["status", "retry_count", "channel_name"], as_dict=True)
+    # A locking read, the first statement after the rollback: it sees the row as it is now
+    # and holds it until the commit below, so a Stop cannot slip in between
+    state = frappe.db.get_value(
+        MIRROR, mirror, ["status", "retry_count", "channel_name"], as_dict=True, for_update=True
+    )
     # Stopped (or deleted) while the run was failing: leave it as the user set it
     if not state or state.status != "Active":
         return

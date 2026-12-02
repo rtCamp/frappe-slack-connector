@@ -11,6 +11,7 @@ from frappe_slack_connector.gmail_mirror.api import MAX_MESSAGE_IDS, find_thread
 from frappe_slack_connector.tests import (
     TEST_SLACK_CHANNEL_ID,
     TEST_USER,
+    TEST_USER_2,
     as_user,
     build_slack_client_mock,
     make_test_slack_channel,
@@ -282,6 +283,27 @@ class TestStopAndRetry(_ApiTestCase):
         stop(thread.name)
         self.assertEqual(frappe.db.get_value(MIRROR, mirror.name, ["status", "last_error"]), ("Stopped", "boom"))
 
+    def test_stop_keeps_the_error_of_a_mirror_that_failed_since_it_was_read(self):
+        """Read as Active, failed for good before the write: wiping the error would let Send again resume a dead Slack thread."""
+        thread = make_test_thread("fsc-api-stop-race")
+        mirror = make_test_mirror(thread.name, thread_ts="5.5")
+        real_get_all = frappe.get_all
+
+        def get_all(doctype, *args, **kwargs):
+            rows = real_get_all(doctype, *args, **kwargs)
+            if doctype == MIRROR and rows:
+                frappe.db.set_value(
+                    MIRROR, mirror.name, {"status": "Failed", "last_error": "Slack error: thread_not_found"}
+                )
+            return rows
+
+        with patch(f"{API}.frappe.get_all", side_effect=get_all):
+            stop(thread.name)
+        row = frappe.db.get_value(MIRROR, mirror.name, ["status", "last_error"], as_dict=True)
+        self.assertEqual((row.status, row.last_error), ("Stopped", "Slack error: thread_not_found"))
+        # and so it is not resumed: a new mirror, a new Slack thread
+        self.assertNotEqual(start(thread.name, CHANNEL), mirror.name)
+
     def test_stop_without_a_mirror_is_refused(self):
         thread = make_test_thread("fsc-api-stop-none")
         with self.assertRaisesRegex(frappe.ValidationError, r"^This thread is not mirrored\.$"):
@@ -424,6 +446,25 @@ class TestFindThread(_ApiTestCase):
         self.assertEqual(last_looked_at["thread"]["name"], thread.name)
         self.assertEqual(find_thread("fsc-find-cap-other", [*filler, "fsc-cap@mail.example.com"]), NOT_FOUND)
 
+    def test_message_ids_in_other_shapes_than_a_list(self):
+        thread = make_test_thread("fsc-find-shapes", emails=0)
+        add_test_email(thread, 1, email_message_id="fsc-shape-1@mail.example.com")
+        for message_ids in (
+            "<fsc-shape-1@mail.example.com>",  # one bare id, as a query string would carry a single one
+            '"<fsc-shape-1@mail.example.com>"',  # the same, as JSON text
+            ' ["fsc-shape-1@mail.example.com"] ',
+        ):
+            with self.subTest(message_ids=message_ids):
+                self.assertEqual(find_thread("fsc-find-shapes-other", message_ids)["thread"]["name"], thread.name)
+        for message_ids in ("[not json", "5", "{}", '[["nested@mail.example.com"]]', "[5, null]"):
+            with self.subTest(message_ids=message_ids):
+                self.assertEqual(find_thread("fsc-find-shapes-other", message_ids), NOT_FOUND)
+
+    def test_empty_thread_id_matches_nothing_by_itself(self):
+        make_test_thread("fsc-find-empty-id", references=[{"reference_id": "x", "reference_type": "Thread-ID"}])
+        self.assertEqual(find_thread(""), NOT_FOUND)
+        self.assertEqual(find_thread("  ", []), NOT_FOUND)
+
     def test_unknown_thread_is_reported_as_not_found(self):
         make_test_thread("fsc-find-some")
         for message_ids in (None, [], "", ["nobody@mail.example.com"], [""], ["<>"]):
@@ -445,6 +486,7 @@ class TestFindThread(_ApiTestCase):
             "Gmail Thread", thread.name, {"reference_doctype": "ToDo", "reference_name": "fsc-no-such-todo"}
         )
         make_test_user(TEST_USER)
+        frappe.clear_messages()
         with as_user(TEST_USER):
             self.assertEqual(find_thread("fsc-find-dangling"), NOT_FOUND)
         # nor a "not found" message for the client to show
@@ -509,6 +551,37 @@ class TestFindThread(_ApiTestCase):
             (failed.name, "Active", "", 0),
         )
 
+    def test_match_the_user_may_not_read_does_not_hide_one_they_may(self):
+        """Message-IDs from reply headers can sit in two Gmail Threads, and thread ids can collide across mailboxes."""
+        make_test_user(TEST_USER)
+        hidden = make_test_thread(
+            "fsc-find-two-hidden",
+            references=[{"reference_id": "fsc-two@mail.example.com", "reference_type": "Message-ID"}],
+        )
+        mine = make_test_thread(
+            "fsc-find-two-mine",
+            involved_users=[{"account": TEST_USER}],
+            references=[{"reference_id": "fsc-two@mail.example.com", "reference_type": "Message-ID"}],
+        )
+        with as_user(TEST_USER):
+            # by a reference both hold, whichever row the database returns first
+            self.assertEqual(
+                find_thread("fsc-find-two-other", ["<fsc-two@mail.example.com>"])["thread"]["name"], mine.name
+            )
+            # the thread id matches the hidden one; the Message-ID still leads to the readable one
+            found = find_thread(hidden.name, ["<fsc-two@mail.example.com>"])
+            self.assertEqual(found["thread"]["name"], mine.name)
+            self.assertEqual(find_thread(hidden.name), NOT_FOUND)
+        self.assertEqual(find_thread(hidden.name)["thread"]["name"], hidden.name)  # Administrator: the id match wins
+
+    def test_someone_who_may_read_no_email_thread_at_all_triggers_no_lookup(self):
+        """The last lookup reads the whole email table; a portal user has no business causing that."""
+        make_test_thread("fsc-find-portal")
+        make_test_user(TEST_USER_2, user_type="Website User")
+        with as_user(TEST_USER_2), patch(f"{API}._candidates") as candidates:
+            self.assertEqual(find_thread("fsc-find-portal", ["x@mail.example.com"]), NOT_FOUND)
+        candidates.assert_not_called()
+
     def test_feature_off_reports_nothing(self):
         make_test_thread("fsc-find-off")
         set_mirroring(False)
@@ -567,6 +640,24 @@ class TestAsAnOrdinaryUser(_ApiTestCase):
         self.assertEqual(row, ("Failed", "boom", 5))
         self.enqueue_post.assert_not_called()
         self.client.chat_postMessage.assert_not_called()
+
+    def test_refusal_does_not_tell_a_missing_thread_from_a_forbidden_one(self):
+        """Nor does it name the record a thread is linked to when that record is gone."""
+        dangling = make_test_thread("fsc-user-dangling")
+        frappe.db.set_value(
+            "Gmail Thread", dangling.name, {"reference_doctype": "ToDo", "reference_name": "fsc-gone-todo"}
+        )
+        make_test_mirror(dangling.name, status="Failed", last_error="boom")
+        frappe.clear_messages()
+        with as_user(TEST_USER):
+            for thread in (dangling.name, "fsc-user-no-such-thread"):
+                for call in (get_status, stop, retry, lambda name: start(name, CHANNEL)):
+                    with self.subTest(thread=thread, call=getattr(call, "__name__", "start")):
+                        with self.assertRaises(frappe.PermissionError) as refused:
+                            call(thread)
+                        self.assertEqual(str(refused.exception), "You do not have access to this email thread.")
+        self.assertNotIn("fsc-gone-todo", str(frappe.get_message_log()))
+        self.enqueue_post.assert_not_called()
 
     def test_user_outside_the_thread_cannot_start_a_mirror(self):
         """The user may see the channel, so nothing but the thread's own permission stands in the way."""

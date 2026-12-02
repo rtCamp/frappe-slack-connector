@@ -283,6 +283,28 @@ class TestStopAndRetry(_ApiTestCase):
         self.enqueue_post.assert_called_once_with(mirror.name, after_commit=True)
         self.assertEqual(self.mirrors_of(thread), 1)
 
+    def test_retry_leaves_a_mirror_stopped_since_its_lookup(self):
+        """A Stop committed between Retry's lookup and its update stands; reactivating would put this mirror
+        beside one started in another channel after the Stop."""
+        thread = make_test_thread("fsc-api-retry-race")
+        mirror = make_test_mirror(thread.name, status="Failed", last_error="x", thread_ts="6.2")
+        real_get_value = frappe.db.get_value
+
+        def get_value(doctype, filters=None, *args, **kwargs):
+            value = real_get_value(doctype, filters, *args, **kwargs)
+            if doctype == MIRROR and isinstance(filters, dict) and filters.get("status") == "Failed":
+                frappe.db.set_value(MIRROR, mirror.name, "status", "Stopped")  # Stop commits right after this read
+            return value
+
+        with (
+            patch(f"{API}.frappe.db.get_value", side_effect=get_value),
+            self.assertRaisesRegex(frappe.ValidationError, "nothing to retry"),
+        ):
+            retry(thread.name)
+        row = frappe.db.get_value(MIRROR, mirror.name, ["status", "last_error"], as_dict=True)
+        self.assertEqual((row.status, row.last_error), ("Stopped", "x"))
+        self.enqueue_post.assert_not_called()
+
     def test_retry_on_an_active_mirror_is_refused(self):
         thread = make_test_thread("fsc-api-retry-active")
         make_test_mirror(thread.name)

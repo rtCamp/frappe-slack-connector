@@ -173,7 +173,12 @@ def retry(thread: str) -> None:
         frappe.throw(_("Gmail thread mirroring is not enabled."))
     frappe.has_permission("Gmail Thread", "write", doc=thread, throw=True)
     name = frappe.db.get_value(MIRROR, {"gmail_thread": thread, "status": "Failed"})
-    if not name:
+    if name:
+        # Only while it is still Failed: a Stop committed since the lookup stands, or this
+        # mirror could run beside one started in another channel after that Stop
+        frappe.db.set_value(
+            MIRROR, {"name": name, "status": "Failed"}, {"status": "Active", "retry_count": 0, "last_error": ""}
+        )
+    if not name or frappe.db.get_value(MIRROR, name, "status") != "Active":
         frappe.throw(_("There is nothing to retry."))
-    frappe.db.set_value(MIRROR, name, {"status": "Active", "retry_count": 0, "last_error": ""})
     enqueue_post(name, after_commit=True)

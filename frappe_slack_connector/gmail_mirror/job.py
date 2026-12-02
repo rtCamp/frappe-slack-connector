@@ -13,7 +13,7 @@ import frappe
 from frappe.utils import cint
 from frappe.utils.file_lock import LockTimeoutError
 
-from frappe_slack_connector.gmail_mirror import MIRROR, MIRROR_MESSAGE, is_enabled
+from frappe_slack_connector.gmail_mirror import MIRROR, MIRROR_MESSAGE, is_enabled, is_switched_on
 from frappe_slack_connector.gmail_mirror.messages import (
     parent_blocks,
     parent_text,
@@ -39,6 +39,9 @@ POST_INTERVAL_SECONDS = 1
 # Failed runs in a row after which a mirror stops retrying by itself
 MAX_RETRIES = 5
 ERROR_TEXT_LIMIT = 500
+# The fallback text of a message carries email text. Slack shows it in notifications, not in
+# the channel, where the blocks are shown. Without parse="none" a bare URL in it becomes a link
+UNPARSED = {"mrkdwn": False, "parse": "none", "unfurl_links": False, "unfurl_media": False}
 
 
 class MirrorCannotContinue(Exception):
@@ -46,9 +49,23 @@ class MirrorCannotContinue(Exception):
 
 
 def enqueue_post(mirror: str, after_commit: bool = False, scheduled: bool = False) -> None:
-    # No job id: the lock serialises runs and a surplus run finds nothing to do, while
-    # dropping a duplicate would lose an email that arrives during a run
-    frappe.enqueue(POST_JOB, queue="long", mirror=mirror, scheduled=scheduled, enqueue_after_commit=after_commit)
+    """Queue a run for the mirror: at once, or when the current transaction has been committed."""
+    if after_commit:
+        frappe.db.after_commit.add(lambda: _enqueue(mirror, scheduled))
+    else:
+        _enqueue(mirror, scheduled)
+
+
+def _enqueue(mirror: str, scheduled: bool) -> None:
+    try:
+        # No job id: the lock serialises runs and a surplus run finds nothing to do, while
+        # dropping a duplicate would lose an email that arrives during a run
+        frappe.enqueue(POST_JOB, queue="long", mirror=mirror, scheduled=scheduled)
+    except Exception as exc:
+        # Left to the retry schedule: with neither a queued run nor a recorded failure the
+        # mirror would sit idle until the next email. No rollback: in an after-commit
+        # callback it would drop the callbacks still waiting
+        _fail(mirror, exc, scheduled=False, rollback=False)
 
 
 def retry_pending() -> None:
@@ -69,13 +86,24 @@ def post_missing(mirror: str, scheduled: bool = False) -> None:
         return
     try:
         with job_lock(f"gmail_mirror_{mirror}", LOCK_TIMEOUT):
-            _post_missing(mirror)
+            try:
+                _post_missing(mirror)
+            except Exception as exc:
+                # Before the lock is released: once it is free a later run may succeed,
+                # and a failure written after that would overwrite its result
+                _fail(mirror, exc, scheduled)
     except Exception as exc:
+        # The lock itself: the wait for an earlier run of this mirror timed out
+        _fail(mirror, exc, scheduled)
+
+
+def _fail(mirror: str, exc: Exception, scheduled: bool, rollback: bool = True) -> None:
+    if rollback:
         frappe.db.rollback()
-        try:
-            _record_failure(mirror, exc, scheduled)
-        except Exception as record_exc:
-            generate_error_log("Gmail thread mirror: could not record a failure", exception=record_exc)
+    try:
+        _record_failure(mirror, exc, scheduled)
+    except Exception as record_exc:
+        generate_error_log("Gmail thread mirror: could not record a failure", exception=record_exc)
 
 
 def _post_missing(mirror: str) -> None:
@@ -99,12 +127,14 @@ def _post_missing(mirror: str) -> None:
     doc = frappe.get_doc("Gmail Thread", state.gmail_thread)
     thread_ts = state.thread_ts
     if not thread_ts:
+        # The channel check above may have waited out a rate limit
+        if not _may_post(mirror):
+            return
         response = client.chat_postMessage(
             channel=state.channel_id,
             text=parent_text(doc),
             blocks=parent_blocks(doc),
-            unfurl_links=False,
-            unfurl_media=False,
+            **UNPARSED,
         )
         thread_ts = response["ts"]
         frappe.db.set_value(MIRROR, mirror, "thread_ts", thread_ts, update_modified=False)
@@ -120,15 +150,14 @@ def _post_missing(mirror: str) -> None:
             if posted_in_this_run:
                 time.sleep(POST_INTERVAL_SECONDS)
             # Stop may have been pressed since the last post, the pause included
-            if not _is_active(mirror):
+            if not _may_post(mirror):
                 return
             response = client.chat_postMessage(
                 channel=state.channel_id,
                 thread_ts=thread_ts,
                 text=reply_text(email),
                 blocks=reply_blocks(email),
-                unfurl_links=False,
-                unfurl_media=False,
+                **UNPARSED,
             )
             posted_in_this_run = True
             posted.append(email.name)
@@ -153,10 +182,11 @@ def _post_missing(mirror: str) -> None:
         frappe.db.commit()  # nosemgrep
 
 
-def _is_active(mirror: str) -> bool:
-    # A new transaction first: the one in progress cannot see a Stop committed after it began
+def _may_post(mirror: str) -> bool:
+    """Asked before every message: the mirror may have been stopped, or the feature switched off, since the last."""
+    # A new transaction first: the one in progress cannot see what was committed after it began
     frappe.db.commit()  # nosemgrep
-    return frappe.db.get_value(MIRROR, mirror, "status") == "Active"
+    return is_switched_on() and frappe.db.get_value(MIRROR, mirror, "status") == "Active"
 
 
 def _record_failure(mirror: str, exc: Exception, scheduled: bool) -> None:
@@ -182,7 +212,8 @@ def _record_failure(mirror: str, exc: Exception, scheduled: bool) -> None:
             values["status"] = "Failed"
     else:
         values["retry_count"] = max(cint(state.retry_count), 1)
-    frappe.db.set_value(MIRROR, mirror, values, update_modified=False)
+    # Only while it is still Active: a Stop committed since the read above stands
+    frappe.db.set_value(MIRROR, {"name": mirror, "status": "Active"}, values, update_modified=False)
     frappe.db.commit()  # nosemgrep
 
 

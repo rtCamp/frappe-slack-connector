@@ -1,4 +1,7 @@
-"""What the Gmail Thread form calls: the state of a thread's mirror, and start, stop and retry."""
+"""
+What the Gmail Thread form calls: the state of a thread's mirror, and start, stop and retry.
+``find_thread`` is for a client outside the ERP, which knows a thread only by its Gmail ids.
+"""
 
 import frappe
 from frappe import _
@@ -18,6 +21,8 @@ from frappe_slack_connector.slack.app import CHANNEL_ID_PATTERN, SlackIntegratio
 LIVE_STATUSES = ("Active", "Failed")
 START_LOCK_TIMEOUT = 10
 STATUS_FIELDS = ["name", "status", "channel_name", "last_error", "retry_count"]
+# Message-IDs looked at when finding a thread; a longer list is cut
+MAX_MESSAGE_IDS = 200
 
 
 def _live_mirror(thread: str, fields: list[str]):
@@ -52,12 +57,8 @@ def _post_note(mirror, text: str, blocks: list[dict]) -> None:
         )
 
 
-@frappe.whitelist()
-def get_status(thread: str) -> dict:
-    """Whether mirroring is available, and the thread's mirror: the live one, else the last stopped one."""
-    if not is_enabled():
-        return {"enabled": False, "mirror": None}
-    frappe.has_permission("Gmail Thread", "read", doc=thread, throw=True)
+def _shown_mirror(thread: str) -> dict | None:
+    """The mirror a user is shown for the thread: the live one, else the last stopped one."""
     mirror = _live_mirror(thread, STATUS_FIELDS)
     if not mirror:
         stopped = frappe.get_all(
@@ -68,7 +69,75 @@ def get_status(thread: str) -> dict:
             limit=1,
         )
         mirror = stopped[0] if stopped else None
-    return {"enabled": True, "mirror": dict(mirror) if mirror else None}
+    return dict(mirror) if mirror else None
+
+
+@frappe.whitelist()
+def get_status(thread: str) -> dict:
+    """Whether mirroring is available, and the thread's mirror: the live one, else the last stopped one."""
+    if not is_enabled():
+        return {"enabled": False, "mirror": None}
+    frappe.has_permission("Gmail Thread", "read", doc=thread, throw=True)
+    return {"enabled": True, "mirror": _shown_mirror(thread)}
+
+
+def _message_ids(message_ids: str | list[str] | None) -> list[str]:
+    """Message-IDs as the Gmail Thread app stores them: without the angle brackets of the header."""
+    if isinstance(message_ids, str):
+        message_ids = frappe.parse_json(message_ids) if message_ids.strip() else []
+    cleaned = [str(message_id).strip().strip("<>").strip() for message_id in message_ids or []]
+    return list(dict.fromkeys(message_id for message_id in cleaned if message_id))[:MAX_MESSAGE_IDS]
+
+
+def _thread_holding(thread_id: str, message_ids: list[str]) -> str | None:
+    """
+    The Gmail Thread for a thread as one mailbox knows it, matched the way the Gmail Thread
+    app matches on import: by its own thread id, then by the ids it noted from other
+    mailboxes and emails, then by the Message-ID stored on each email.
+    """
+    name = frappe.db.get_value("Gmail Thread", {"gmail_thread_id": thread_id})
+    if name:
+        return name
+    in_thread = {"parenttype": "Gmail Thread"}
+    parents = frappe.get_all(
+        "Gmail Thread Reference",
+        filters={"reference_id": ["in", [thread_id, *message_ids]], **in_thread},
+        pluck="parent",
+        limit=1,
+    )
+    if not parents and message_ids:
+        parents = frappe.get_all(
+            "Single Email CT", filters={"email_message_id": ["in", message_ids], **in_thread}, pluck="parent", limit=1
+        )
+    return parents[0] if parents else None
+
+
+def _may_read(thread: str) -> bool:
+    try:
+        return bool(frappe.has_permission("Gmail Thread", "read", doc=thread))
+    except frappe.DoesNotExistError:
+        # The Gmail Thread app asks the record the thread is linked to, and that record may be gone
+        frappe.clear_last_message()
+        return False
+
+
+@frappe.whitelist()
+def find_thread(thread_id: str, message_ids: str | list[str] | None = None) -> dict:
+    """
+    For a client that knows an email thread only by its Gmail ids, such as a Gmail add-on:
+    the Gmail Thread holding it, and the mirror its form would show. Gmail's thread ids
+    differ per mailbox, so the Message-IDs of the thread's emails are needed to find a
+    thread that was imported from someone else's mailbox.
+
+    A thread the user may not read is reported like one that is not there.
+    """
+    if not is_enabled():
+        return {"enabled": False, "thread": None, "mirror": None}
+    name = _thread_holding(thread_id, _message_ids(message_ids))
+    if not name or not _may_read(name):
+        return {"enabled": True, "thread": None, "mirror": None}
+    subject = frappe.db.get_value("Gmail Thread", name, "subject_of_first_mail")
+    return {"enabled": True, "thread": {"name": name, "subject": subject}, "mirror": _shown_mirror(name)}
 
 
 @frappe.whitelist(methods=["POST"])

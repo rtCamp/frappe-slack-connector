@@ -143,6 +143,9 @@ doc_events = {
     "Gmail Thread": {
         "on_update": "frappe_slack_connector.gmail_mirror.events.on_thread_update",
     },
+    "Slack Settings": {
+        "on_update": "frappe_slack_connector.gmail_mirror.events.on_settings_update",
+    },
     "Leave Application": {
         "after_insert": "frappe_slack_connector.override.leave_application.after_insert",
         "before_validate": [

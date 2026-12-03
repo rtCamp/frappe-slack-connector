@@ -141,6 +141,10 @@ class TestOnSettingsUpdate(_HookTestCase):
 
     def switch(self, enabled: bool, **other_fields) -> None:
         settings = frappe.get_doc("Slack Settings")
+        # Mandatory on the form; a site where Slack was never set up has neither
+        for token in ("slack_bot_token", "slack_signing_token"):
+            if not settings.get(token):
+                settings.set(token, "test-token")
         settings.update({"enable_gmail_thread_mirroring": int(enabled), **other_fields})
         settings.save()
 

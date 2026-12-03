@@ -32,6 +32,8 @@ required_apps = ["frappe/erpnext", "frappe/hrms"]
 doctype_js = {
     "User Meta": "public/js/user_meta.js",
     "User": "public/js/user_doctype.js",
+    # Inert unless the Frappe Gmail Thread app is installed
+    "Gmail Thread": "public/js/gmail_thread.js",
 }
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
@@ -137,6 +139,13 @@ after_migrate = "frappe_slack_connector.setup.install"
 # Hook on document methods and events
 
 doc_events = {
+    # Inert unless the Frappe Gmail Thread app is installed
+    "Gmail Thread": {
+        "on_update": "frappe_slack_connector.gmail_mirror.events.on_thread_update",
+    },
+    "Slack Settings": {
+        "on_update": "frappe_slack_connector.gmail_mirror.events.on_settings_update",
+    },
     "Leave Application": {
         "after_insert": "frappe_slack_connector.override.leave_application.after_insert",
         "before_validate": [
@@ -187,6 +196,9 @@ scheduler_events = {
         ],
         "0 8 * * *": [
             "frappe_slack_connector.tasks.workload_reminder.send_daily_workload_reminder",
+        ],
+        "*/10 * * * *": [
+            "frappe_slack_connector.gmail_mirror.job.retry_pending",
         ],
     },
     "all": [

@@ -34,6 +34,21 @@ def _live_mirror(thread: str, fields: list[str]):
     return rows[0] if rows else None
 
 
+def _locked_mirror(thread: str, statuses: tuple[str, ...], fields: list[str]):
+    """
+    The thread's mirror in one of the statuses, as it is now, held until this request
+    commits. The job writes to the mirror while a request runs, and with snapshot
+    isolation the database refuses a write to a row that changed after the transaction
+    first read anything. So the request starts a new transaction here, whose first
+    statement is a locking read: it sees what the job has committed and makes the job
+    wait with what it has not.
+    """
+    frappe.db.commit()  # nosemgrep
+    return frappe.db.get_value(
+        MIRROR, {"gmail_thread": thread, "status": ["in", statuses]}, fields, as_dict=True, for_update=True
+    )
+
+
 def _resolve_channel_id(channel: str) -> str | None:
     """The Slack ID for a Slack Channel row; the row's own value when it is an ID, else looked up by name."""
     stored = frappe.db.get_value("Slack Channel", channel, "channel_id")
@@ -266,18 +281,16 @@ def _resume(thread: str, channel: str, channel_id: str):
 def stop(thread: str) -> None:
     """Stop the thread's mirror. Messages already in Slack stay; a note says no more will follow."""
     _check(thread, "write")
-    mirror = _live_mirror(thread, ["name", "status", "channel_id", "thread_ts"])
+    mirror = _locked_mirror(thread, LIVE_STATUSES, ["name", "status", "channel_id", "thread_ts"])
     if not mirror:
         frappe.throw(_("This thread is not mirrored."))
     values = {"status": "Stopped"}
     if mirror.status == "Active":
-        # A passing error that was still being retried is not a reason to refuse a later resume
+        # A passing error that was still being retried is not a reason to refuse a later resume.
+        # The error of a mirror that has failed for good is kept, so that sending again does
+        # not resume a Slack thread that is gone
         values.update(retry_count=0, last_error="")
-    # Only as it was read: if the job has failed it for good since, that error is kept,
-    # so that sending again does not resume a Slack thread that is gone
-    frappe.db.set_value(MIRROR, {"name": mirror.name, "status": mirror.status}, values)
-    if frappe.db.get_value(MIRROR, mirror.name, "status") != "Stopped":
-        frappe.db.set_value(MIRROR, mirror.name, "status", "Stopped")
+    frappe.db.set_value(MIRROR, mirror.name, values)
     # Committed before Slack is called: a job that is posting only sees a committed Stop
     frappe.db.commit()  # nosemgrep
     if mirror.thread_ts:
@@ -290,13 +303,10 @@ def retry(thread: str) -> None:
     if not is_enabled():
         frappe.throw(_("Gmail thread mirroring is not enabled."))
     _check(thread, "write")
-    name = frappe.db.get_value(MIRROR, {"gmail_thread": thread, "status": "Failed"})
-    if name:
-        # Only while it is still Failed: a Stop committed since the lookup stands, or this
-        # mirror could run beside one started in another channel after that Stop
-        frappe.db.set_value(
-            MIRROR, {"name": name, "status": "Failed"}, {"status": "Active", "retry_count": 0, "last_error": ""}
-        )
-    if not name or frappe.db.get_value(MIRROR, name, "status") != "Active":
+    # Only a mirror that is Failed now: a Stop committed while this request ran stands, or
+    # this mirror could run beside one started in another channel after that Stop
+    mirror = _locked_mirror(thread, ("Failed",), ["name"])
+    if not mirror:
         frappe.throw(_("There is nothing to retry."))
-    enqueue_post(name, after_commit=True)
+    frappe.db.set_value(MIRROR, mirror.name, {"status": "Active", "retry_count": 0, "last_error": ""})
+    enqueue_post(mirror.name, after_commit=True)

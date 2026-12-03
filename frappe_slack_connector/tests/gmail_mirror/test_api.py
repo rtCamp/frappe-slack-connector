@@ -62,6 +62,18 @@ class _ApiTestCase(IntegrationTestCase):
     def mirrors_of(self, thread):
         return frappe.db.count(MIRROR, {"gmail_thread": thread.name})
 
+    def job_commits_meanwhile(self, mirror, values: dict) -> None:
+        """
+        The job changes the mirror while a request runs. The request's transaction cannot
+        see that until it commits and a new one begins, so the change lands at its next commit.
+        """
+
+        def commit():
+            self.commit.side_effect = None
+            frappe.db.set_value(MIRROR, mirror.name, values)
+
+        self.commit.side_effect = commit
+
 
 @requires_gmail_thread
 class TestStart(_ApiTestCase):
@@ -252,7 +264,7 @@ class TestStopAndRetry(_ApiTestCase):
         self.commit.side_effect = lambda: order.append("commit")
         self.client.chat_postMessage.side_effect = lambda **kwargs: order.append("note") or {"ok": True, "ts": "5.2"}
         stop(thread.name)
-        self.assertEqual(order, ["commit", "note"])
+        self.assertEqual(order, ["commit", "commit", "note"])
 
     def test_stop_with_a_pending_temporary_error_can_still_be_resumed(self):
         """Only a mirror stopped while failed keeps its error; a passing error must not cost the Slack thread."""
@@ -283,26 +295,25 @@ class TestStopAndRetry(_ApiTestCase):
         stop(thread.name)
         self.assertEqual(frappe.db.get_value(MIRROR, mirror.name, ["status", "last_error"]), ("Stopped", "boom"))
 
-    def test_stop_keeps_the_error_of_a_mirror_that_failed_since_it_was_read(self):
-        """Read as Active, failed for good before the write: wiping the error would let Send again resume a dead Slack thread."""
+    def test_stop_keeps_the_error_of_a_mirror_that_failed_while_the_request_ran(self):
+        """Failed for good by the job meanwhile: wiping the error would let Send again resume a dead Slack thread."""
         thread = make_test_thread("fsc-api-stop-race")
         mirror = make_test_mirror(thread.name, thread_ts="5.5")
-        real_get_all = frappe.get_all
-
-        def get_all(doctype, *args, **kwargs):
-            rows = real_get_all(doctype, *args, **kwargs)
-            if doctype == MIRROR and rows:
-                frappe.db.set_value(
-                    MIRROR, mirror.name, {"status": "Failed", "last_error": "Slack error: thread_not_found"}
-                )
-            return rows
-
-        with patch(f"{API}.frappe.get_all", side_effect=get_all):
-            stop(thread.name)
+        self.job_commits_meanwhile(mirror, {"status": "Failed", "last_error": "Slack error: thread_not_found"})
+        stop(thread.name)
         row = frappe.db.get_value(MIRROR, mirror.name, ["status", "last_error"], as_dict=True)
         self.assertEqual((row.status, row.last_error), ("Stopped", "Slack error: thread_not_found"))
         # and so it is not resumed: a new mirror, a new Slack thread
         self.assertNotEqual(start(thread.name, CHANNEL), mirror.name)
+
+    def test_stop_clears_a_passing_error_the_job_noted_while_the_request_ran(self):
+        thread = make_test_thread("fsc-api-stop-race-passing")
+        mirror = make_test_mirror(thread.name, thread_ts="5.6")
+        self.job_commits_meanwhile(mirror, {"retry_count": 1, "last_error": "Slack error: internal_error"})
+        stop(thread.name)
+        row = frappe.db.get_value(MIRROR, mirror.name, ["status", "retry_count", "last_error"], as_dict=True)
+        self.assertEqual((row.status, row.retry_count, row.last_error or ""), ("Stopped", 0, ""))
+        self.assertEqual(start(thread.name, CHANNEL), mirror.name)
 
     def test_stop_without_a_mirror_is_refused(self):
         thread = make_test_thread("fsc-api-stop-none")
@@ -328,23 +339,13 @@ class TestStopAndRetry(_ApiTestCase):
         self.enqueue_post.assert_called_once_with(mirror.name, after_commit=True)
         self.assertEqual(self.mirrors_of(thread), 1)
 
-    def test_retry_leaves_a_mirror_stopped_since_its_lookup(self):
-        """A Stop committed between Retry's lookup and its update stands; reactivating would put this mirror
-        beside one started in another channel after the Stop."""
+    def test_retry_leaves_a_mirror_that_was_stopped_while_the_request_ran(self):
+        """A Stop committed meanwhile stands; reactivating would put this mirror beside one started
+        in another channel after the Stop."""
         thread = make_test_thread("fsc-api-retry-race")
         mirror = make_test_mirror(thread.name, status="Failed", last_error="x", thread_ts="6.2")
-        real_get_value = frappe.db.get_value
-
-        def get_value(doctype, filters=None, *args, **kwargs):
-            value = real_get_value(doctype, filters, *args, **kwargs)
-            if doctype == MIRROR and isinstance(filters, dict) and filters.get("status") == "Failed":
-                frappe.db.set_value(MIRROR, mirror.name, "status", "Stopped")  # Stop commits right after this read
-            return value
-
-        with (
-            patch(f"{API}.frappe.db.get_value", side_effect=get_value),
-            self.assertRaisesRegex(frappe.ValidationError, r"^There is nothing to retry\.$"),
-        ):
+        self.job_commits_meanwhile(mirror, {"status": "Stopped"})
+        with self.assertRaisesRegex(frappe.ValidationError, r"^There is nothing to retry\.$"):
             retry(thread.name)
         row = frappe.db.get_value(MIRROR, mirror.name, ["status", "last_error"], as_dict=True)
         self.assertEqual((row.status, row.last_error), ("Stopped", "x"))

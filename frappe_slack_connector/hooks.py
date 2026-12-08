@@ -142,6 +142,7 @@ doc_events = {
     # Inert unless the Frappe Gmail Thread app is installed
     "Gmail Thread": {
         "on_update": "frappe_slack_connector.gmail_mirror.events.on_thread_update",
+        "after_rename": "frappe_slack_connector.gmail_mirror.events.on_thread_rename",
     },
     "Slack Settings": {
         "on_update": "frappe_slack_connector.gmail_mirror.events.on_settings_update",

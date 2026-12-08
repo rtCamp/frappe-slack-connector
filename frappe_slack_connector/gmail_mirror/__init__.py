@@ -10,6 +10,9 @@ import frappe
 MIRROR = "Slack Thread Mirror"
 MIRROR_MESSAGE = "Slack Thread Mirror Message"
 SETTING = "enable_gmail_thread_mirroring"
+# A failed mirror counts as live: it is retried or stopped, never bypassed by a new
+# send, so a failure cannot lead to a second Slack thread for the same email thread
+LIVE_STATUSES = ("Active", "Failed")
 
 
 def is_gmail_thread_installed() -> bool:

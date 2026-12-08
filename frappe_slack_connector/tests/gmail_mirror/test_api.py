@@ -378,8 +378,22 @@ class TestGetStatus(_ApiTestCase):
         failed = make_test_mirror(thread.name, status="Failed", last_error="boom", retry_count=5)
         self.assertEqual(
             get_status(thread.name)["mirror"],
-            {"name": failed.name, "status": "Failed", "channel_name": CHANNEL, "last_error": "boom", "retry_count": 5},
+            {
+                "name": failed.name,
+                "status": "Failed",
+                "channel_name": CHANNEL,
+                "last_error": "boom",
+                "retry_count": 5,
+                "permalink": None,
+            },
         )
+
+    def test_reports_the_link_to_the_slack_thread_once_the_job_has_noted_it(self):
+        thread = make_test_thread("fsc-api-status-link")
+        link = "https://example.slack.com/archives/C0TEST/p1700000000000001"
+        make_test_mirror(thread.name, thread_ts="1700000000.000001", permalink=link)
+        self.assertEqual(get_status(thread.name)["mirror"]["permalink"], link)
+        self.assertEqual(find_thread("fsc-api-status-link")["mirror"]["permalink"], link)
 
     def test_feature_off_reports_nothing(self):
         thread = make_test_thread("fsc-api-status-off")

@@ -43,6 +43,8 @@ ERROR_TEXT_LIMIT = 500
 # the channel, where the blocks are shown. Without parse="none" a bare URL in it becomes a link
 UNPARSED = {"mrkdwn": False, "parse": "none", "unfurl_links": False, "unfurl_media": False}
 SWITCHED_OFF_TEXT = "Mirroring was switched off before every email was posted."
+# Length of the mirror's "permalink" field
+PERMALINK_LIMIT = 500
 
 
 class MirrorCannotContinue(Exception):
@@ -116,7 +118,7 @@ def _post_missing(mirror: str) -> None:
     state = frappe.db.get_value(
         MIRROR,
         mirror,
-        ["gmail_thread", "channel_id", "channel_name", "thread_ts", "status", "retry_count", "last_error"],
+        ["gmail_thread", "channel_id", "channel_name", "thread_ts", "permalink", "status", "retry_count", "last_error"],
         as_dict=True,
     )
     if not state or state.status != "Active":
@@ -132,6 +134,7 @@ def _post_missing(mirror: str) -> None:
 
     doc = frappe.get_doc("Gmail Thread", state.gmail_thread)
     thread_ts = state.thread_ts
+    posted_parent = not thread_ts
     if not thread_ts:
         # The channel check above may have waited out a rate limit
         if not _may_post(mirror):
@@ -145,6 +148,8 @@ def _post_missing(mirror: str) -> None:
         thread_ts = response["ts"]
         # Must not be lost: without it the next run would post a second parent message
         _write(mirror, {"thread_ts": thread_ts})
+    if not state.permalink:
+        _note_permalink(client, mirror, state.channel_id, thread_ts, log_refusal=posted_parent)
 
     posted_in_this_run = False
     while True:
@@ -189,6 +194,39 @@ def _post_missing(mirror: str) -> None:
     now = frappe.db.get_value(MIRROR, mirror, ["retry_count", "last_error"], as_dict=True)
     if now and (cint(now.retry_count) or now.last_error):
         _write(mirror, {"retry_count": 0, "last_error": ""}, while_active=True)
+
+
+def _note_permalink(client, mirror: str, channel_id: str, thread_ts: str, log_refusal: bool) -> None:
+    """
+    Keep the link to the Slack thread, for whoever shows the mirror's state. Asked for
+    once, here, so that showing the state never has to call Slack. The mirror works
+    without it: if Slack does not give one, the next run asks again. Only the run that
+    posted the parent message logs a refusal; a link Slack never gives would otherwise
+    add an Error Log entry with every email.
+    """
+    try:
+        permalink = client.chat_getPermalink(channel=channel_id, message_ts=thread_ts).get("permalink")
+    except Exception as exc:
+        if log_refusal:
+            generate_error_log(
+                "Gmail thread mirror: could not get the link to the Slack thread",
+                message=f"Mirror {mirror}",
+                exception=exc,
+            )
+        return
+    # Shown as a link later: nothing but a web address that fits the field is kept
+    if not isinstance(permalink, str) or not permalink.startswith("https://") or len(permalink) > PERMALINK_LIMIT:
+        return
+    try:
+        _write(mirror, {"permalink": permalink})
+    except Exception as exc:
+        # Nothing of this run is waiting in the transaction: _write commits before it writes
+        frappe.db.rollback()
+        generate_error_log(
+            "Gmail thread mirror: could not store the link to the Slack thread",
+            message=f"Mirror {mirror}",
+            exception=exc,
+        )
 
 
 def _write(mirror: str, values: dict, while_active: bool = False) -> None:

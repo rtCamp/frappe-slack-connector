@@ -20,7 +20,8 @@ from frappe_slack_connector.slack.app import CHANNEL_ID_PATTERN, SlackIntegratio
 # send, so a failure cannot lead to a second Slack thread for the same email thread
 LIVE_STATUSES = ("Active", "Failed")
 START_LOCK_TIMEOUT = 10
-STATUS_FIELDS = ["name", "status", "channel_name", "last_error", "retry_count"]
+# "permalink" is the link to the Slack thread, empty until the job has posted its first message
+STATUS_FIELDS = ["name", "status", "channel_name", "last_error", "retry_count", "permalink"]
 # Message-IDs looked at when finding a thread; a longer list is cut
 MAX_MESSAGE_IDS = 200
 # Rows read per lookup when finding a thread; the first thread the user may read is taken

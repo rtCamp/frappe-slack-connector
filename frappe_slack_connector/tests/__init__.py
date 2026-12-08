@@ -131,6 +131,10 @@ def build_slack_client_mock(**overrides):
     defaults = {
         "chat_postMessage": {"ok": True, "ts": "1700000000.000001"},
         "chat_update": {"ok": True, "ts": "1700000000.000001"},
+        "chat_getPermalink": {
+            "ok": True,
+            "permalink": f"https://example.slack.com/archives/{TEST_SLACK_CHANNEL_ID}/p1700000000000001",
+        },
         "views_open": {"ok": True},
         "views_update": {"ok": True},
         "views_push": {"ok": True},

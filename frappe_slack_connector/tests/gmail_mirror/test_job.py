@@ -26,6 +26,7 @@ from frappe_slack_connector.tests.gmail_mirror import (
 )
 
 JOB = "frappe_slack_connector.gmail_mirror.job"
+PERMALINK = "https://example.slack.com/archives/C0TEST/p1700000000000001"
 
 
 @contextlib.contextmanager
@@ -174,7 +175,7 @@ class TestPostMissing(_JobTestCase):
     def test_status_is_read_in_a_fresh_transaction_before_each_post(self):
         """A Stop committed by the form's request is only visible to a transaction started after it."""
         thread = make_test_thread("fsc-job-fresh", emails=2)
-        mirror = make_test_mirror(thread.name, thread_ts="9.1")
+        mirror = make_test_mirror(thread.name, thread_ts="9.1", permalink=PERMALINK)
         order = []
         self.commit.side_effect = lambda: order.append("commit")
         self.client.chat_postMessage.side_effect = lambda **kwargs: order.append("post") or {"ok": True, "ts": "9.2"}
@@ -394,6 +395,124 @@ class TestPostMissing(_JobTestCase):
         for call in self.calls():
             self.assertIs(call.kwargs["mrkdwn"], False)
             self.assertEqual(call.kwargs["parse"], "none")
+
+
+@requires_gmail_thread
+class TestSlackThreadLink(_JobTestCase):
+    """The link to the Slack thread is kept on the mirror, for whoever shows the mirror's state."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.chat_getPermalink.return_value = {"ok": True, "permalink": PERMALINK}
+
+    def link(self, mirror):
+        return frappe.db.get_value(MIRROR, mirror, "permalink")
+
+    def test_first_run_keeps_the_link_to_the_parent_message(self):
+        thread = make_test_thread("fsc-link-first", emails=2)
+        mirror = make_test_mirror(thread.name)
+        post_missing(mirror.name)
+        self.assertEqual(self.link(mirror.name), PERMALINK)
+        self.client.chat_getPermalink.assert_called_once_with(
+            channel=TEST_SLACK_CHANNEL_ID, message_ts=_state(mirror.name).thread_ts
+        )
+
+    def test_link_is_there_before_the_first_email_is_posted(self):
+        """A client that waits for the link learns from it that the Slack thread exists."""
+        thread = make_test_thread("fsc-link-early", emails=2)
+        mirror = make_test_mirror(thread.name)
+        seen = []
+
+        def post(**kwargs):
+            seen.append(self.link(mirror.name))
+            return {"ok": True, "ts": f"1700000000.{len(seen):06d}"}
+
+        self.client.chat_postMessage.side_effect = post
+        post_missing(mirror.name)
+        self.assertEqual(seen, [None, PERMALINK, PERMALINK])
+
+    def test_later_run_does_not_ask_slack_for_the_link_again(self):
+        thread = make_test_thread("fsc-link-once", emails=1)
+        mirror = make_test_mirror(thread.name)
+        post_missing(mirror.name)
+        add_test_email(thread, 2)
+        post_missing(mirror.name)
+        self.assertEqual(self.client.chat_getPermalink.call_count, 1)
+        self.assertEqual(self.link(mirror.name), PERMALINK)
+
+    def test_mirror_without_a_link_gets_it_on_its_next_run_without_a_second_parent(self):
+        thread = make_test_thread("fsc-link-late", emails=1)
+        mirror = make_test_mirror(thread.name, thread_ts="1699999999.000100")
+        post_missing(mirror.name)
+        self.assertEqual(self.link(mirror.name), PERMALINK)
+        self.client.chat_getPermalink.assert_called_once_with(
+            channel=TEST_SLACK_CHANNEL_ID, message_ts="1699999999.000100"
+        )
+        self.assertEqual([c.kwargs.get("thread_ts") for c in self.calls()], ["1699999999.000100"])
+
+    def test_slack_refusing_the_link_does_not_hold_up_or_fail_the_mirror(self):
+        self.client.chat_getPermalink.side_effect = api_error("internal_error")
+        thread = make_test_thread("fsc-link-refused", emails=2)
+        mirror = make_test_mirror(thread.name)
+        post_missing(mirror.name)
+        state = _state(mirror.name)
+        self.assertEqual((state.status, state.retry_count, state.last_error or ""), ("Active", 0, ""))
+        self.assertEqual(len(_posted_keys(mirror.name)), 2)
+        self.assertIsNone(self.link(mirror.name))
+        self.generate_error_log.assert_called_once()
+        self.rollback.assert_not_called()
+
+    def test_refusal_on_a_later_run_is_not_logged_again(self):
+        """Every run of a mirror without a link asks for it: a link Slack never gives must not fill the Error Log."""
+        self.client.chat_getPermalink.side_effect = api_error("message_not_found")
+        thread = make_test_thread("fsc-link-quiet", emails=1)
+        mirror = make_test_mirror(thread.name, thread_ts="1699999999.000200")
+        post_missing(mirror.name)
+        add_test_email(thread, 2)
+        post_missing(mirror.name)
+        self.assertEqual(self.client.chat_getPermalink.call_count, 2)
+        self.generate_error_log.assert_not_called()
+        self.assertEqual(len(_posted_keys(mirror.name)), 2)
+        self.assertEqual(_state(mirror.name).status, "Active")
+
+    def test_link_that_cannot_be_stored_does_not_hold_up_or_fail_the_mirror(self):
+        thread = make_test_thread("fsc-link-db", emails=2)
+        mirror = make_test_mirror(thread.name)
+        real_set_value = frappe.db.set_value
+
+        def set_value(doctype, name, field, *args, **kwargs):
+            if isinstance(field, dict) and "permalink" in field:
+                raise frappe.db.DataError("Data too long for column 'permalink'")
+            return real_set_value(doctype, name, field, *args, **kwargs)
+
+        with patch(f"{JOB}.frappe.db.set_value", side_effect=set_value):
+            post_missing(mirror.name)
+        state = _state(mirror.name)
+        self.assertEqual((state.status, state.retry_count, state.last_error or ""), ("Active", 0, ""))
+        self.assertEqual(len(_posted_keys(mirror.name)), 2)
+        self.assertEqual(state.thread_ts, "1700000000.000001")
+        self.assertIsNone(self.link(mirror.name))
+        self.generate_error_log.assert_called_once()
+
+    def test_answer_that_is_not_a_web_link_is_not_kept(self):
+        answers = (
+            {"ok": True},
+            {"ok": True, "permalink": None},
+            {"ok": True, "permalink": ""},
+            {"ok": True, "permalink": "javascript:alert(1)"},
+            {"ok": True, "permalink": "http://example.slack.com/archives/C0TEST/p1"},
+            {"ok": True, "permalink": ["https://example.slack.com/archives/C0TEST/p1"]},
+            {"ok": True, "permalink": "https://example.slack.com/archives/C0TEST/p1?" + "x" * 500},
+        )
+        for n, answer in enumerate(answers):
+            with self.subTest(answer=answer):
+                self.client.chat_getPermalink.return_value = answer
+                thread = make_test_thread(f"fsc-link-odd-{n}", emails=1)
+                mirror = make_test_mirror(thread.name)
+                post_missing(mirror.name)
+                self.assertIsNone(self.link(mirror.name))
+                self.assertEqual(_state(mirror.name).status, "Active")
+                self.assertEqual(len(_posted_keys(mirror.name)), 1)
 
 
 @requires_gmail_thread

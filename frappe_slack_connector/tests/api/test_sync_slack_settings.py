@@ -176,6 +176,7 @@ class TestSyncSlackChannelsRows(IntegrationTestCase):
     """What a sync leaves in the Slack Channel table, given what Slack reports."""
 
     LOG_TITLE = "Slack: Error syncing Slack channels"
+    KEPT = "fsc_sync_kept"
 
     def setUp(self):
         self.addCleanup(frappe.db.rollback)
@@ -201,23 +202,50 @@ class TestSyncSlackChannelsRows(IntegrationTestCase):
         )
         return {r.channel_id: (r.name, r.channel_name) for r in rows}
 
-    def sync(self, *channels: tuple[str, str]) -> None:
-        """Run the job the way the scheduler does: nobody is told anything, and no other job is queued."""
+    def sync(self, *channels: tuple[str, str], notify: bool = False) -> list[str]:
+        """
+        Run the job on what Slack lists and return what a user was shown.
+
+        The job commits and rolls back for real, which a test must not do to the
+        site: here a commit only marks a point in the test's transaction, and a
+        rollback goes back to the last mark. What the job keeps and what it
+        undoes is then the same as on a live site.
+        """
         slack = MagicMock()
         slack.get_slack_channels.return_value = [{"id": i, "name": n} for i, n in channels]
+        real_rollback, real_msgprint = frappe.db.rollback, frappe.msgprint
+
+        def commit():
+            frappe.db.savepoint(self.KEPT)
+
+        def rollback(*, save_point=None, chain=False):
+            real_rollback(save_point=save_point or self.KEPT)
+
+        def msgprint(*args, **kwargs):
+            # A message for a browser stays here; frappe.throw must still raise
+            if not (kwargs.get("realtime") or kwargs.get("alert")):
+                return real_msgprint(*args, **kwargs)
+
+        frappe.db.savepoint(self.KEPT)
         with (
             patch(f"{SYNC_MODULE}.SlackIntegration", return_value=slack),
-            patch(f"{SYNC_MODULE}.frappe.db.commit"),
-            patch(f"{SYNC_MODULE}.frappe.msgprint") as msgprint,
+            patch.object(frappe.db, "commit", side_effect=commit),
+            patch.object(frappe.db, "rollback", side_effect=rollback),
+            patch(f"{SYNC_MODULE}.frappe.msgprint", side_effect=msgprint) as shown,
             patch(f"{SYNC_MODULE}.frappe.enqueue") as enqueue,
         ):
-            sync_slack_channels_job()
-        msgprint.assert_not_called()
+            sync_slack_channels_job(notify=notify)
+        # A rename must not queue a search rebuild for every channel
         enqueue.assert_not_called()
+        return [
+            f"{c.kwargs.get('indicator')}: {c.args[0] if c.args else c.kwargs.get('msg')}"
+            for c in shown.call_args_list
+            if c.kwargs.get("realtime") or c.kwargs.get("alert")
+        ]
 
     def test_channel_renamed_in_slack_keeps_its_row_under_the_new_name(self):
         self.row("fsc-sync-old", "C0FSCSYNC01")
-        self.sync(("C0FSCSYNC01", "fsc-sync-new"), ("C0FSCSYNC02", "fsc-sync-later"))
+        shown = self.sync(("C0FSCSYNC01", "fsc-sync-new"), ("C0FSCSYNC02", "fsc-sync-later"))
         self.assertEqual(
             self.stored(),
             {
@@ -227,6 +255,8 @@ class TestSyncSlackChannelsRows(IntegrationTestCase):
             },
         )
         self.assertEqual(self.new_errors(), [])
+        # Run by the scheduler, the job tells nobody anything
+        self.assertEqual(shown, [])
 
     def test_record_that_points_at_a_renamed_channel_follows_it(self):
         self.row("fsc-sync-linked", "C0FSCSYNC03")
@@ -247,26 +277,58 @@ class TestSyncSlackChannelsRows(IntegrationTestCase):
         self.assertEqual(self.new_errors(), [])
 
     def test_channel_that_takes_the_old_name_of_a_renamed_one_gets_its_own_row(self):
-        self.row("fsc-sync-reused", "C0FSCSYNC13")
-        self.sync(("C0FSCSYNC13", "fsc-sync-moved-on"), ("C0FSCSYNC14", "fsc-sync-reused"))
+        """Whichever of the two Slack lists first: the row stays with its channel id."""
+        listings = {
+            "renamed first": (("C0FSCSYNC13", "fsc-sync-moved-on"), ("C0FSCSYNC14", "fsc-sync-reused")),
+            "newcomer first": (("C0FSCSYNC14", "fsc-sync-reused"), ("C0FSCSYNC13", "fsc-sync-moved-on")),
+        }
+        for order, listing in listings.items():
+            with self.subTest(order):
+                self.row("fsc-sync-reused", "C0FSCSYNC13")
+                self.sync(*listing)
+                self.assertEqual(
+                    self.stored(),
+                    {
+                        "C0FSCSYNC13": ("fsc-sync-moved-on", "fsc-sync-moved-on"),
+                        "C0FSCSYNC14": ("fsc-sync-reused", "fsc-sync-reused"),
+                    },
+                )
+                self.assertEqual(self.new_errors(), [])
+                frappe.db.rollback()
+
+    def test_row_of_that_name_with_another_id_is_left_alone(self):
+        """A row typed in by hand, or of a channel Slack no longer lists: not the job's to hand to another channel."""
+        self.row("fsc-sync-typed", "fsc-sync-typed")
+        self.sync(("C0FSCSYNC04", "fsc-sync-typed"), ("C0FSCSYNC16", "fsc-sync-next"))
         self.assertEqual(
             self.stored(),
             {
-                "C0FSCSYNC13": ("fsc-sync-moved-on", "fsc-sync-moved-on"),
-                "C0FSCSYNC14": ("fsc-sync-reused", "fsc-sync-reused"),
+                "fsc-sync-typed": ("fsc-sync-typed", "fsc-sync-typed"),
+                # The channels after it are still stored
+                "C0FSCSYNC16": ("fsc-sync-next", "fsc-sync-next"),
             },
         )
         self.assertEqual(self.new_errors(), [])
 
-    def test_row_holding_another_id_gets_the_id_slack_reports(self):
-        """A row can be typed in by hand with the name in both fields."""
-        self.row("fsc-sync-typed", "fsc-sync-typed")
-        self.sync(("C0FSCSYNC04", "fsc-sync-typed"))
-        self.assertEqual(self.stored(), {"C0FSCSYNC04": ("fsc-sync-typed", "fsc-sync-typed")})
+    def test_channel_listed_twice_is_stored_once(self):
+        """Slack's pages are not a snapshot: a channel can come back on a later page."""
+        self.row("fsc-sync-twice-old", "C0FSCSYNC17")
+        self.sync(
+            ("C0FSCSYNC15", "fsc-sync-twice"),
+            ("C0FSCSYNC17", "fsc-sync-twice-renamed"),
+            ("C0FSCSYNC15", "fsc-sync-twice"),
+            ("C0FSCSYNC17", "fsc-sync-twice-renamed"),
+        )
+        self.assertEqual(
+            self.stored(),
+            {
+                "C0FSCSYNC15": ("fsc-sync-twice", "fsc-sync-twice"),
+                "C0FSCSYNC17": ("fsc-sync-twice-renamed", "fsc-sync-twice-renamed"),
+            },
+        )
         self.assertEqual(self.new_errors(), [])
 
-    def test_channel_that_cannot_be_stored_does_not_stop_the_others(self):
-        """A rename onto the name of a row Slack no longer lists is refused; it is reported, and the run goes on."""
+    def test_rename_onto_a_name_another_row_holds_is_reported_and_the_rest_goes_on(self):
         self.row("fsc-sync-moving", "C0FSCSYNC05")
         self.row("fsc-sync-taken", "C0FSCSYNC06")
         self.sync(("C0FSCSYNC05", "fsc-sync-taken"), ("C0FSCSYNC07", "fsc-sync-fresh"))
@@ -280,19 +342,53 @@ class TestSyncSlackChannelsRows(IntegrationTestCase):
         )
         errors = self.new_errors()
         self.assertEqual(len(errors), 1)
-        lines = errors[0].split("\n")
+        summary, _, trace = errors[0].partition("\nException:\n")
+        lines = summary.split("\n")
         self.assertEqual(lines[0], "These channels could not be stored:")
         self.assertEqual(len(lines), 2)
-        self.assertRegex(lines[1], r"^fsc-sync-taken \(C0FSCSYNC05\): .*fsc-sync-taken")
+        self.assertRegex(lines[1], r"^fsc-sync-taken \(C0FSCSYNC05\): [A-Za-z]+Error: .*fsc-sync-taken")
+        # Where it went wrong, for whoever reads the log
+        self.assertIn("Traceback", trace)
+        self.assertIn("rename_doc", trace)
 
-    def test_slack_that_cannot_be_asked_is_logged_and_not_raised(self):
-        slack = MagicMock()
-        slack.get_slack_channels.side_effect = RuntimeError("fsc: no answer from Slack")
-        with patch(f"{SYNC_MODULE}.SlackIntegration", return_value=slack):
-            sync_slack_channels_job()
+    def test_channel_that_fails_half_way_is_undone_alone(self):
+        """What was stored before it stays, what it wrote itself goes, and the channels after it are stored."""
+        self.row("fsc-sync-first", "C0FSCSYNC20")
+        self.row("fsc-sync-half", "C0FSCSYNC21")
+        # A row whose channel name was edited by hand: renaming another row to that name
+        # gets as far as the new record name, then fails on the name field
+        other = self.row("fsc-sync-other", "C0FSCSYNC22")
+        frappe.db.set_value("Slack Channel", other.name, "channel_name", "fsc-sync-wanted")
+        self.sync(
+            ("C0FSCSYNC20", "fsc-sync-first-renamed"),
+            ("C0FSCSYNC21", "fsc-sync-wanted"),
+            ("C0FSCSYNC22", "fsc-sync-other"),
+            ("C0FSCSYNC23", "fsc-sync-after"),
+        )
+        self.assertEqual(
+            self.stored(),
+            {
+                "C0FSCSYNC20": ("fsc-sync-first-renamed", "fsc-sync-first-renamed"),
+                "C0FSCSYNC21": ("fsc-sync-half", "fsc-sync-half"),
+                "C0FSCSYNC22": ("fsc-sync-other", "fsc-sync-wanted"),
+                "C0FSCSYNC23": ("fsc-sync-after", "fsc-sync-after"),
+            },
+        )
         errors = self.new_errors()
         self.assertEqual(len(errors), 1)
-        self.assertIn("fsc: no answer from Slack", errors[0])
+        self.assertIn("\nfsc-sync-wanted (C0FSCSYNC21): ", errors[0])
+
+    def test_settings_that_cannot_be_used_are_logged_and_not_raised(self):
+        with (
+            patch(f"{SYNC_MODULE}.SlackIntegration", side_effect=RuntimeError("fsc: no bot token")),
+            patch(f"{SYNC_MODULE}.frappe.msgprint") as msgprint,
+        ):
+            sync_slack_channels_job()
+        # Run by the scheduler, there is nobody to show it to
+        msgprint.assert_not_called()
+        errors = self.new_errors()
+        self.assertEqual(len(errors), 1)
+        self.assertIn("fsc: no bot token", errors[0])
 
     def test_nothing_is_written_when_slack_reports_what_is_stored(self):
         row = self.row("fsc-sync-same", "C0FSCSYNC08")
@@ -305,20 +401,14 @@ class TestSyncSlackChannelsRows(IntegrationTestCase):
     def test_user_who_asked_for_the_sync_is_told_how_many_were_stored(self):
         self.row("fsc-sync-moving", "C0FSCSYNC09")
         self.row("fsc-sync-taken", "C0FSCSYNC10")
-        slack = MagicMock()
-        slack.get_slack_channels.return_value = [
-            {"id": "C0FSCSYNC09", "name": "fsc-sync-taken"},
-            {"id": "C0FSCSYNC11", "name": "fsc-sync-fresh"},
-            {"id": "C0FSCSYNC12", "name": "fsc-sync-fresh-too"},
-        ]
-        with (
-            patch(f"{SYNC_MODULE}.SlackIntegration", return_value=slack),
-            patch(f"{SYNC_MODULE}.frappe.db.commit"),
-            patch(f"{SYNC_MODULE}.frappe.msgprint") as msgprint,
-        ):
-            sync_slack_channels_job(notify=True)
-        done = [c.args[0] for c in msgprint.call_args_list if c.kwargs.get("indicator") == "green"]
-        self.assertEqual(done, ["Synced 2 Slack channels successfully"])
+        shown = self.sync(
+            ("C0FSCSYNC09", "fsc-sync-taken"),
+            ("C0FSCSYNC11", "fsc-sync-fresh"),
+            ("C0FSCSYNC12", "fsc-sync-fresh-too"),
+            notify=True,
+        )
+        self.assertEqual([m for m in shown if m.startswith("green")], ["green: Synced 2 Slack channels successfully"])
+        self.assertEqual(len([m for m in shown if m.startswith("red")]), 1)
 
 
 class TestSyncEndpointsHttpMethod(IntegrationTestCase):

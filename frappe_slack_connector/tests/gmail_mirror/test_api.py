@@ -315,6 +315,40 @@ class TestStopAndRetry(_ApiTestCase):
         self.assertEqual((row.status, row.retry_count, row.last_error or ""), ("Stopped", 0, ""))
         self.assertEqual(start(thread.name, CHANNEL), mirror.name)
 
+    def test_stop_posts_no_note_in_a_channel_that_can_no_longer_take_the_mirror(self):
+        """The note names the user. A mirror fails when its channel is shared with another organisation, and
+        stopping that mirror must not send a name there."""
+        thread = make_test_thread("fsc-api-stop-shared")
+        cases = ({"is_ext_shared": True}, {"is_pending_ext_shared": True}, {"is_archived": True}, {"is_member": False})
+        for flags in cases:
+            with self.subTest(flags=flags):
+                mirror = make_test_mirror(thread.name, status="Failed", last_error="boom", thread_ts="5.1")
+                self.client.conversations_info.return_value = channel_info(**flags)
+                stop(thread.name)
+                self.client.conversations_info.assert_called_with(channel=TEST_SLACK_CHANNEL_ID)
+                self.assertEqual(frappe.db.get_value(MIRROR, mirror.name, "status"), "Stopped")
+        self.client.chat_postMessage.assert_not_called()
+        self.generate_error_log.assert_not_called()
+
+    def test_stop_survives_a_channel_that_cannot_be_checked(self):
+        thread = make_test_thread("fsc-api-stop-unchecked")
+        mirror = make_test_mirror(thread.name, thread_ts="5.1")
+        self.client.conversations_info.side_effect = api_error("internal_error")
+        stop(thread.name)
+        self.assertEqual(frappe.db.get_value(MIRROR, mirror.name, "status"), "Stopped")
+        self.client.chat_postMessage.assert_not_called()
+        self.generate_error_log.assert_called_once()
+
+    def test_stop_is_refused_when_the_feature_is_off(self):
+        """Like Start and Retry: while mirroring is switched off, nothing is sent to Slack."""
+        thread = make_test_thread("fsc-api-stop-off")
+        mirror = make_test_mirror(thread.name, thread_ts="5.1")
+        set_mirroring(False)
+        with self.assertRaisesRegex(frappe.ValidationError, r"^Gmail thread mirroring is not enabled\.$"):
+            stop(thread.name)
+        self.assertEqual(frappe.db.get_value(MIRROR, mirror.name, "status"), "Active")
+        self.client.chat_postMessage.assert_not_called()
+
     def test_stop_without_a_mirror_is_refused(self):
         thread = make_test_thread("fsc-api-stop-none")
         with self.assertRaisesRegex(frappe.ValidationError, r"^This thread is not mirrored\.$"):

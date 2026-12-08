@@ -107,21 +107,53 @@ class TestOnThreadUpdate(_HookTestCase):
         self.commit()
         self.assertEqual(self.queued(), [mirror.name])
 
-    def test_feature_off_leaves_nothing_for_after_the_commit(self):
+    def test_feature_off_queues_nothing(self):
         thread = make_test_thread("fsc-event-off")
         make_test_mirror(thread.name)
         set_mirroring(False)
         self.callbacks.reset()
         add_test_email(thread, 3)
-        self.assertEqual(self.left_for_after_commit(), [])
+        self.commit()
+        self.enqueue_post.assert_not_called()
+
+    def test_mirroring_switched_on_while_the_sync_was_saving_is_queued(self):
+        """The sync's transaction cannot see a switch committed after it began; the switch is read after the
+        commit. Switching on runs every active mirror once, and that run may finish before this email is committed."""
+        thread = make_test_thread("fsc-event-late-switch")
+        mirror = make_test_mirror(thread.name)
+        set_mirroring(False)
+        self.callbacks.reset()
+        add_test_email(thread, 3)
+        set_mirroring(True)
+        self.commit()
+        self.assertEqual(self.queued(), [mirror.name])
+
+    def test_mirroring_switched_off_while_the_sync_was_saving_is_not_queued(self):
+        thread = make_test_thread("fsc-event-late-off")
+        make_test_mirror(thread.name)
+        self.callbacks.reset()
+        add_test_email(thread, 3)
+        set_mirroring(False)
+        self.commit()
+        self.enqueue_post.assert_not_called()
 
     def test_a_failure_in_the_hook_does_not_break_the_save(self):
         """The hook runs inside the Gmail sync's save; raising there would make the sync skip the email."""
         thread = make_test_thread("fsc-event-broken")
         make_test_mirror(thread.name)
-        with patch(f"{EVENTS}.is_switched_on", side_effect=RuntimeError("database is away")):
+        with patch(f"{EVENTS}.partial", side_effect=RuntimeError("out of memory")):
             add_test_email(thread, 3)
         self.assertEqual(len(frappe.get_doc("Gmail Thread", thread.name).emails), 3)
+        self.log.assert_called_once()
+
+    def test_a_switch_that_cannot_be_read_after_the_commit_is_logged_and_not_raised(self):
+        thread = make_test_thread("fsc-event-broken-switch")
+        make_test_mirror(thread.name)
+        self.callbacks.reset()
+        add_test_email(thread, 3)
+        with patch(f"{EVENTS}.is_switched_on", side_effect=RuntimeError("database is away")):
+            self.commit()
+        self.enqueue_post.assert_not_called()
         self.log.assert_called_once()
 
     def test_a_failure_after_the_commit_is_logged_and_not_raised(self):
@@ -132,6 +164,59 @@ class TestOnThreadUpdate(_HookTestCase):
         add_test_email(thread, 3)
         self.enqueue_post.side_effect = RuntimeError("queue is down")
         self.commit()
+        self.log.assert_called_once()
+
+
+@requires_gmail_thread
+class TestOnThreadRename(_HookTestCase):
+    """The thread is really renamed. A mirror knows its thread by name, held as text, which a rename does not follow."""
+
+    def test_a_renamed_thread_keeps_its_mirror(self):
+        thread = make_test_thread("fsc-rename-old")
+        mirror = make_test_mirror(thread.name, thread_ts="9.1")
+        stopped = make_test_mirror(thread.name, status="Stopped")
+        other = make_test_mirror(make_test_thread("fsc-rename-bystander").name)
+        frappe.rename_doc("Gmail Thread", thread.name, "fsc-rename-new", force=True)
+        row = frappe.db.get_value(MIRROR, mirror.name, ["gmail_thread", "status", "thread_ts"], as_dict=True)
+        self.assertEqual((row.gmail_thread, row.status, row.thread_ts), ("fsc-rename-new", "Active", "9.1"))
+        self.assertEqual(
+            frappe.db.get_value(MIRROR, stopped.name, ["gmail_thread", "status"]), ("fsc-rename-new", "Stopped")
+        )
+        self.assertEqual(frappe.db.get_value(MIRROR, other.name, "gmail_thread"), "fsc-rename-bystander")
+        self.log.assert_not_called()
+
+    def test_new_emails_of_a_renamed_thread_still_reach_its_mirror(self):
+        thread = make_test_thread("fsc-rename-flow")
+        mirror = make_test_mirror(thread.name)
+        frappe.rename_doc("Gmail Thread", thread.name, "fsc-rename-flow-new", force=True)
+        self.callbacks.reset()
+        add_test_email(frappe.get_doc("Gmail Thread", "fsc-rename-flow-new"), 3)
+        self.commit()
+        self.assertEqual(self.queued(), [mirror.name])
+
+    def test_a_thread_merged_into_a_mirrored_one_does_not_leave_it_two_live_mirrors(self):
+        """Start allows one live mirror per thread; a merge must not get around that."""
+        merged = make_test_thread("fsc-merge-from")
+        target = make_test_thread("fsc-merge-into")
+        active = make_test_mirror(merged.name, thread_ts="9.1")
+        failed_thread = make_test_thread("fsc-merge-from-failed")
+        failed = make_test_mirror(failed_thread.name, status="Failed", last_error="boom")
+        kept = make_test_mirror(target.name, thread_ts="9.2")
+        frappe.rename_doc("Gmail Thread", merged.name, target.name, merge=True, force=True)
+        frappe.rename_doc("Gmail Thread", failed_thread.name, target.name, merge=True, force=True)
+        self.assertEqual(frappe.db.get_value(MIRROR, active.name, ["gmail_thread", "status"]), (target.name, "Stopped"))
+        self.assertEqual(
+            frappe.db.get_value(MIRROR, failed.name, ["gmail_thread", "status", "last_error"]),
+            (target.name, "Stopped", "boom"),
+        )
+        self.assertEqual(frappe.db.get_value(MIRROR, kept.name, ["gmail_thread", "status"]), (target.name, "Active"))
+
+    def test_a_failure_does_not_break_the_rename(self):
+        thread = make_test_thread("fsc-rename-broken")
+        make_test_mirror(thread.name)
+        with patch(f"{EVENTS}.frappe.db.set_value", side_effect=RuntimeError("database is away")):
+            frappe.rename_doc("Gmail Thread", thread.name, "fsc-rename-broken-new", force=True)
+        self.assertTrue(frappe.db.exists("Gmail Thread", "fsc-rename-broken-new"))
         self.log.assert_called_once()
 
 

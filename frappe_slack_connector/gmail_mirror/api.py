@@ -8,7 +8,7 @@ from frappe import _
 from frappe.utils import get_fullname
 from frappe.utils.file_lock import LockTimeoutError
 
-from frappe_slack_connector.gmail_mirror import MIRROR, is_enabled
+from frappe_slack_connector.gmail_mirror import LIVE_STATUSES, MIRROR, is_enabled
 from frappe_slack_connector.gmail_mirror.job import enqueue_post
 from frappe_slack_connector.gmail_mirror.messages import RESUMED_TEXT, STOPPED_TEXT, resumed_blocks, stopped_blocks
 from frappe_slack_connector.gmail_mirror.slack import PROBLEM_MESSAGES, channel_problem, mirror_client
@@ -16,9 +16,6 @@ from frappe_slack_connector.helpers.error import generate_error_log
 from frappe_slack_connector.helpers.locks import job_lock
 from frappe_slack_connector.slack.app import CHANNEL_ID_PATTERN, SlackIntegration
 
-# A failed mirror counts as live: it is retried or stopped, never bypassed by a new
-# send, so a failure cannot lead to a second Slack thread for the same email thread
-LIVE_STATUSES = ("Active", "Failed")
 START_LOCK_TIMEOUT = 10
 # "permalink" is the link to the Slack thread, empty until the job has posted its first message
 STATUS_FIELDS = ["name", "status", "channel_name", "last_error", "retry_count", "permalink"]
@@ -59,9 +56,16 @@ def _resolve_channel_id(channel: str) -> str | None:
 
 
 def _post_note(mirror, text: str, blocks: list[dict]) -> None:
-    """A note in the mirror's Slack thread. Best effort: the change it announces has already been made."""
+    """
+    A note in the mirror's Slack thread. Best effort: the change it announces has already
+    been made. The note names the user, so it is not sent to a channel that can no longer
+    take the mirror, such as one that has since been shared with another organisation.
+    """
     try:
-        mirror_client().chat_postMessage(
+        client = mirror_client()
+        if channel_problem(client, mirror.channel_id):
+            return
+        client.chat_postMessage(
             channel=mirror.channel_id,
             thread_ts=mirror.thread_ts,
             text=text,
@@ -281,6 +285,8 @@ def _resume(thread: str, channel: str, channel_id: str):
 @frappe.whitelist(methods=["POST"])
 def stop(thread: str) -> None:
     """Stop the thread's mirror. Messages already in Slack stay; a note says no more will follow."""
+    if not is_enabled():
+        frappe.throw(_("Gmail thread mirroring is not enabled."))
     _check(thread, "write")
     mirror = _locked_mirror(thread, LIVE_STATUSES, ["name", "status", "channel_id", "thread_ts"])
     if not mirror:

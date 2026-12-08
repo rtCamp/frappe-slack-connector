@@ -1,8 +1,11 @@
 import frappe
 from frappe import _
+from frappe.model.rename_doc import rename_doc
 
 from frappe_slack_connector.helpers.error import generate_error_log
 from frappe_slack_connector.slack.app import SlackIntegration
+
+CHANNEL_SAVEPOINT = "slack_channel_sync"
 
 
 @frappe.whitelist(methods=["POST"])
@@ -139,35 +142,33 @@ def sync_slack_channels_job(notify: bool = False):
             return
 
         # Fetch all existing channels in ONE query
-        existing = frappe.db.get_all(
-            "Slack Channel",
-            fields=["name", "channel_id", "channel_name"],
-        )
-        existing_map = {
-            ch["channel_name"]: {"name": ch["name"], "channel_id": ch["channel_id"], "channel_name": ch["channel_name"]}
-            for ch in existing
-        }
+        existing = frappe.db.get_all("Slack Channel", fields=["name", "channel_id"])
+        names = {ch["name"] for ch in existing}
+        name_of = {ch["channel_id"]: ch["name"] for ch in existing}
 
+        failed = []
         for ch in channels:
-            if ch["name"] in existing_map:
-                # Only update if something changed
-                if existing_map[ch["name"]]["channel_name"] != ch["name"]:
-                    frappe.db.set_value("Slack Channel", existing_map[ch["name"]]["name"], "channel_name", ch["name"])
-                # else skip — nothing changed
-            else:
-                frappe.get_doc(
-                    {
-                        "doctype": "Slack Channel",
-                        "channel_id": ch["id"],
-                        "channel_name": ch["name"],
-                    }
-                ).insert(ignore_permissions=True)
+            # One channel that cannot be stored must not undo or stop the others
+            frappe.db.savepoint(CHANNEL_SAVEPOINT)
+            try:
+                _store_slack_channel(ch["id"], ch["name"], name_of.get(ch["id"]), names)
+            except Exception as e:
+                frappe.db.rollback(save_point=CHANNEL_SAVEPOINT)
+                failed.append(f"{ch['name']} ({ch['id']}): {e}")
 
         frappe.db.commit()
 
+        if failed:
+            generate_error_log(
+                title="Error syncing Slack channels",
+                message="\n".join(["These channels could not be stored:", *failed]),
+                msgprint=notify,
+                realtime=notify,
+            )
+
         if notify:
             frappe.msgprint(
-                _("Synced {0} Slack channels successfully").format(len(channels)),
+                _("Synced {0} Slack channels successfully").format(len(channels) - len(failed)),
                 realtime=True,
                 indicator="green",
             )
@@ -179,3 +180,39 @@ def sync_slack_channels_job(notify: bool = False):
             msgprint=notify,
             realtime=notify,
         )
+
+
+def _store_slack_channel(channel_id: str, channel_name: str, stored_name: str | None, names: set[str]) -> None:
+    """
+    Bring the Slack Channel row of one channel in line with Slack. A channel is
+    known by its id: its name can change in Slack, and the row is named after it.
+    ``stored_name`` is the row that holds the id, ``names`` every row there is.
+    """
+    if stored_name == channel_name:
+        # skip: nothing changed
+        return
+
+    if stored_name:
+        # Renamed in Slack: the row is renamed, so records that link to it follow.
+        # No search rebuild: that is one more queued job for every renamed channel
+        rename_doc(
+            "Slack Channel",
+            stored_name,
+            channel_name,
+            ignore_permissions=True,
+            show_alert=False,
+            rebuild_search=False,
+        )
+        # Another channel may have taken the old name in the same listing
+        names.discard(stored_name)
+    elif channel_name in names:
+        # The row of this name holds something else as its id: Slack has the right one
+        frappe.db.set_value("Slack Channel", channel_name, "channel_id", channel_id)
+    else:
+        frappe.get_doc(
+            {
+                "doctype": "Slack Channel",
+                "channel_id": channel_id,
+                "channel_name": channel_name,
+            }
+        ).insert(ignore_permissions=True)

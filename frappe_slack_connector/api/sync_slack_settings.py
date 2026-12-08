@@ -1,5 +1,6 @@
 import frappe
 from frappe import _
+from frappe.model.rename_doc import rename_doc
 
 from frappe_slack_connector.helpers.error import generate_error_log
 from frappe_slack_connector.slack.app import SlackIntegration
@@ -138,36 +139,56 @@ def sync_slack_channels_job(notify: bool = False):
         if not channels:
             return
 
-        # Fetch all existing channels in ONE query
-        existing = frappe.db.get_all(
-            "Slack Channel",
-            fields=["name", "channel_id", "channel_name"],
-        )
-        existing_map = {
-            ch["channel_name"]: {"name": ch["name"], "channel_id": ch["channel_id"], "channel_name": ch["channel_name"]}
-            for ch in existing
-        }
-
-        for ch in channels:
-            if ch["name"] in existing_map:
-                # Only update if something changed
-                if existing_map[ch["name"]]["channel_name"] != ch["name"]:
-                    frappe.db.set_value("Slack Channel", existing_map[ch["name"]]["name"], "channel_name", ch["name"])
-                # else skip — nothing changed
-            else:
-                frappe.get_doc(
-                    {
-                        "doctype": "Slack Channel",
-                        "channel_id": ch["id"],
-                        "channel_name": ch["name"],
-                    }
-                ).insert(ignore_permissions=True)
-
+        # Asking Slack took a while. What follows reads and locks rows in a transaction
+        # of its own, so that it works on the tables as they are now
         frappe.db.commit()
+
+        # Fetch all existing channels in ONE query
+        existing = frappe.db.get_all("Slack Channel", fields=["name", "channel_id"])
+        names = {ch["name"] for ch in existing}
+        name_of = {ch["channel_id"]: ch["name"] for ch in existing}
+
+        failed = []
+        # A channel is known by its id: its name can change in Slack. Channels that have
+        # a row come first, so that a rename frees the old name for a channel that took it
+        for ch in sorted(channels, key=lambda ch: ch["id"] not in name_of):
+            channel_id, channel_name = ch["id"], ch["name"]
+            stored_name = name_of.get(channel_id)
+            if stored_name == channel_name:
+                # skip: nothing changed
+                continue
+            if not stored_name and channel_name in names:
+                # skip: a row of this name belongs to another id (typed in by hand, or of a
+                # channel Slack did not list). It is not this job's to hand to another channel
+                continue
+
+            # Each channel is kept or undone on its own: one that cannot be stored
+            # does not take the others with it
+            try:
+                _store_slack_channel(channel_id, channel_name, stored_name)
+                frappe.db.commit()
+            except Exception as e:
+                frappe.db.rollback()
+                failed.append((f"{channel_name} ({channel_id}): {type(e).__name__}: {e}", e))
+                continue
+
+            # Slack's pages are not a snapshot, the same channel can be listed again
+            name_of[channel_id] = channel_name
+            names.discard(stored_name)
+
+        if failed:
+            generate_error_log(
+                title="Error syncing Slack channels",
+                message="\n".join(["These channels could not be stored:", *(line for line, _ in failed)]),
+                # The traceback of the first one: the others most often failed the same way
+                exception=failed[0][1],
+                msgprint=notify,
+                realtime=notify,
+            )
 
         if notify:
             frappe.msgprint(
-                _("Synced {0} Slack channels successfully").format(len(channels)),
+                _("Synced {0} Slack channels successfully").format(len(channels) - len(failed)),
                 realtime=True,
                 indicator="green",
             )
@@ -179,3 +200,26 @@ def sync_slack_channels_job(notify: bool = False):
             msgprint=notify,
             realtime=notify,
         )
+
+
+def _store_slack_channel(channel_id: str, channel_name: str, stored_name: str | None) -> None:
+    """Rename the row that holds the channel's id, or insert one when no row holds it."""
+    if stored_name:
+        # Renamed in Slack: the row is renamed, so records that link to it follow.
+        # No search rebuild: that is one more queued job for every renamed channel
+        rename_doc(
+            "Slack Channel",
+            stored_name,
+            channel_name,
+            ignore_permissions=True,
+            show_alert=False,
+            rebuild_search=False,
+        )
+    else:
+        frappe.get_doc(
+            {
+                "doctype": "Slack Channel",
+                "channel_id": channel_id,
+                "channel_name": channel_name,
+            }
+        ).insert(ignore_permissions=True)

@@ -475,6 +475,25 @@ class TestSlackThreadLink(_JobTestCase):
         self.assertEqual(len(_posted_keys(mirror.name)), 2)
         self.assertEqual(_state(mirror.name).status, "Active")
 
+    def test_link_that_cannot_be_stored_on_a_later_run_is_not_logged_again(self):
+        """Like a refusal by Slack: while the link is missing every run tries, and only the first may log."""
+        thread = make_test_thread("fsc-link-db-quiet", emails=1)
+        mirror = make_test_mirror(thread.name, thread_ts="1699999999.000300")
+        real_set_value = frappe.db.set_value
+
+        def set_value(doctype, name, field, *args, **kwargs):
+            if isinstance(field, dict) and "permalink" in field:
+                raise frappe.db.DataError("Data too long for column 'permalink'")
+            return real_set_value(doctype, name, field, *args, **kwargs)
+
+        with patch(f"{JOB}.frappe.db.set_value", side_effect=set_value):
+            post_missing(mirror.name)
+        self.generate_error_log.assert_not_called()
+        self.rollback.assert_called_once()
+        state = _state(mirror.name)
+        self.assertEqual((state.status, state.retry_count, state.last_error or ""), ("Active", 0, ""))
+        self.assertEqual(len(_posted_keys(mirror.name)), 1)
+
     def test_link_that_cannot_be_stored_does_not_hold_up_or_fail_the_mirror(self):
         thread = make_test_thread("fsc-link-db", emails=2)
         mirror = make_test_mirror(thread.name)

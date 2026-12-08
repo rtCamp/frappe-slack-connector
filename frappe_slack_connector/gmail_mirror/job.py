@@ -149,7 +149,7 @@ def _post_missing(mirror: str) -> None:
         # Must not be lost: without it the next run would post a second parent message
         _write(mirror, {"thread_ts": thread_ts})
     if not state.permalink:
-        _note_permalink(client, mirror, state.channel_id, thread_ts, log_refusal=posted_parent)
+        _note_permalink(client, mirror, state.channel_id, thread_ts, log_failure=posted_parent)
 
     posted_in_this_run = False
     while True:
@@ -196,18 +196,18 @@ def _post_missing(mirror: str) -> None:
         _write(mirror, {"retry_count": 0, "last_error": ""}, while_active=True)
 
 
-def _note_permalink(client, mirror: str, channel_id: str, thread_ts: str, log_refusal: bool) -> None:
+def _note_permalink(client, mirror: str, channel_id: str, thread_ts: str, log_failure: bool) -> None:
     """
     Keep the link to the Slack thread, for whoever shows the mirror's state. Asked for
     once, here, so that showing the state never has to call Slack. The mirror works
-    without it: if Slack does not give one, the next run asks again. Only the run that
-    posted the parent message logs a refusal; a link Slack never gives would otherwise
-    add an Error Log entry with every email.
+    without it: if no link is kept, the next run asks again. Only the run that posted
+    the parent message logs why; a link that Slack never gives, or that cannot be stored,
+    would otherwise add an Error Log entry with every email.
     """
     try:
         permalink = client.chat_getPermalink(channel=channel_id, message_ts=thread_ts).get("permalink")
     except Exception as exc:
-        if log_refusal:
+        if log_failure:
             generate_error_log(
                 "Gmail thread mirror: could not get the link to the Slack thread",
                 message=f"Mirror {mirror}",
@@ -222,11 +222,12 @@ def _note_permalink(client, mirror: str, channel_id: str, thread_ts: str, log_re
     except Exception as exc:
         # Nothing of this run is waiting in the transaction: _write commits before it writes
         frappe.db.rollback()
-        generate_error_log(
-            "Gmail thread mirror: could not store the link to the Slack thread",
-            message=f"Mirror {mirror}",
-            exception=exc,
-        )
+        if log_failure:
+            generate_error_log(
+                "Gmail thread mirror: could not store the link to the Slack thread",
+                message=f"Mirror {mirror}",
+                exception=exc,
+            )
 
 
 def _write(mirror: str, values: dict, while_active: bool = False) -> None:

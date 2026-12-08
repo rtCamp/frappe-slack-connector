@@ -19,9 +19,9 @@ from frappe_slack_connector.slack.app import CHANNEL_ID_PATTERN, SlackIntegratio
 START_LOCK_TIMEOUT = 10
 # "permalink" is the link to the Slack thread, empty until the job has posted its first message
 STATUS_FIELDS = ["name", "status", "channel_name", "last_error", "retry_count", "permalink"]
-# Message-IDs looked at when finding a thread; a longer list is cut
+# Entries of a list of Message-IDs looked at when finding a thread; a longer list is cut
 MAX_MESSAGE_IDS = 200
-# Rows read per lookup when finding a thread; the first thread the user may read is taken
+# Threads read per lookup when finding a thread; the first one the user may read is taken
 MAX_MATCHES = 20
 
 
@@ -103,11 +103,12 @@ def get_status(thread: str) -> dict:
     return {"enabled": True, "mirror": _shown_mirror(thread)}
 
 
-def _message_ids(message_ids: str | list[str] | None) -> list[str]:
+def _message_ids(message_ids: str | list | None) -> list[str]:
     """
     Message-IDs as the Gmail Thread app stores them: without the angle brackets of the
     header. Text is read as a JSON list when it is one (how a query string carries a
-    list), and as a single id otherwise.
+    list), and as a single id otherwise. Of a list, the first MAX_MESSAGE_IDS entries
+    are looked at, and those that are not text are dropped.
     """
     if isinstance(message_ids, str):
         text = message_ids.strip()
@@ -120,10 +121,11 @@ def _message_ids(message_ids: str | list[str] | None) -> list[str]:
         message_ids = parsed if isinstance(parsed, list) else [text]
     cleaned = [
         message_id.strip().strip('"').strip().strip("<>").strip()
-        for message_id in message_ids or []
+        # Cut before anything else: the work done here is bounded by the limit, not by what was sent
+        for message_id in (message_ids or [])[:MAX_MESSAGE_IDS]
         if isinstance(message_id, str)
     ]
-    return list(dict.fromkeys(message_id for message_id in cleaned if message_id))[:MAX_MESSAGE_IDS]
+    return list(dict.fromkeys(message_id for message_id in cleaned if message_id))
 
 
 def _candidates(thread_id: str, message_ids: list[str]):
@@ -148,24 +150,17 @@ def _candidates(thread_id: str, message_ids: list[str]):
     ids = [thread_id, *message_ids] if thread_id else message_ids
     if not ids:
         return
+    # Each thread once: a long thread matches once per email, and counted in rows it
+    # could use up the limit alone, hiding a thread the user may read behind one they may not
+    threads = {"pluck": "parent", "distinct": True, "order_by": "parent asc", "limit": MAX_MATCHES}
     in_thread = {"parenttype": "Gmail Thread"}
     yield from unseen(
-        frappe.get_all(
-            "Gmail Thread Reference",
-            filters={"reference_id": ["in", ids], **in_thread},
-            pluck="parent",
-            limit=MAX_MATCHES,
-        )
+        frappe.get_all("Gmail Thread Reference", filters={"reference_id": ["in", ids], **in_thread}, **threads)
     )
     if message_ids:
         # Not indexed: this reads the whole email table, which is why it comes last
         yield from unseen(
-            frappe.get_all(
-                "Single Email CT",
-                filters={"email_message_id": ["in", message_ids], **in_thread},
-                pluck="parent",
-                limit=MAX_MATCHES,
-            )
+            frappe.get_all("Single Email CT", filters={"email_message_id": ["in", message_ids], **in_thread}, **threads)
         )
 
 
@@ -185,7 +180,7 @@ def _check(thread: str, ptype: str) -> None:
 
 
 @frappe.whitelist()
-def find_thread(thread_id: str, message_ids: str | list[str] | None = None) -> dict:
+def find_thread(thread_id: str, message_ids: str | list | None = None) -> dict:
     """
     For a client that knows an email thread only by its Gmail ids, such as a Gmail add-on:
     the Gmail Thread holding it, and the mirror its form would show. Gmail's thread ids

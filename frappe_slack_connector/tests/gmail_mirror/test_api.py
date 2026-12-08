@@ -7,7 +7,15 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils.file_lock import LockTimeoutError
 
 from frappe_slack_connector.gmail_mirror import MIRROR
-from frappe_slack_connector.gmail_mirror.api import MAX_MESSAGE_IDS, find_thread, get_status, retry, start, stop
+from frappe_slack_connector.gmail_mirror.api import (
+    MAX_MATCHES,
+    MAX_MESSAGE_IDS,
+    find_thread,
+    get_status,
+    retry,
+    start,
+    stop,
+)
 from frappe_slack_connector.tests import (
     TEST_SLACK_CHANNEL_ID,
     TEST_USER,
@@ -494,6 +502,10 @@ class TestFindThread(_ApiTestCase):
         last_looked_at = find_thread("fsc-find-cap-other", [*filler[:-1], "fsc-cap@mail.example.com"])
         self.assertEqual(last_looked_at["thread"]["name"], thread.name)
         self.assertEqual(find_thread("fsc-find-cap-other", [*filler, "fsc-cap@mail.example.com"]), NOT_FOUND)
+        # the cut is made on what was sent: entries that repeat or are dropped count too
+        for entries in (["filler@mail.example.com"] * MAX_MESSAGE_IDS, [None] * MAX_MESSAGE_IDS):
+            with self.subTest(entries=entries[0]):
+                self.assertEqual(find_thread("fsc-find-cap-other", [*entries, "fsc-cap@mail.example.com"]), NOT_FOUND)
 
     def test_message_ids_in_other_shapes_than_a_list(self):
         thread = make_test_thread("fsc-find-shapes", emails=0)
@@ -623,6 +635,33 @@ class TestFindThread(_ApiTestCase):
             self.assertEqual(find_thread(hidden.name), NOT_FOUND)
         self.assertEqual(find_thread(hidden.name)["thread"]["name"], hidden.name)  # Administrator: the id match wins
 
+    def _thread_holding(self, name: str, message_ids: list[str], by: str, **fields):
+        """A Gmail Thread that matches each of the Message-IDs: by a reference it noted, or by an email of its own."""
+        if by == "references":
+            noted = [{"reference_id": message_id, "reference_type": "Message-ID"} for message_id in message_ids]
+            return make_test_thread(name, emails=0, references=noted, **fields)
+        thread = make_test_thread(name, emails=0, **fields)
+        for n, message_id in enumerate(message_ids, start=1):
+            add_test_email(thread, n, email_message_id=message_id)
+        return thread
+
+    def test_thread_with_many_matches_does_not_crowd_out_one_the_user_may_read(self):
+        """A long thread matches once per email. The matches read per lookup are counted in threads, not in rows:
+        counted in rows, one thread the user may not read could use them all up."""
+        make_test_user(TEST_USER)
+        for by in ("references", "emails"):
+            with self.subTest(by=by):
+                message_ids = [f"fsc-crowd-{by}-{n}@mail.example.com" for n in range(MAX_MATCHES + 1)]
+                # a hidden thread on either side of the readable one, whichever way the rows come back
+                self._thread_holding(f"fsc-crowd-{by}-1", message_ids[1:], by)
+                mine = self._thread_holding(
+                    f"fsc-crowd-{by}-2", message_ids[:1], by, involved_users=[{"account": TEST_USER}]
+                )
+                self._thread_holding(f"fsc-crowd-{by}-3", message_ids[1:], by)
+                with as_user(TEST_USER):
+                    found = find_thread(f"fsc-crowd-{by}-other", message_ids)["thread"]
+                self.assertEqual(found and found["name"], mine.name)
+
     def test_someone_who_may_read_no_email_thread_at_all_triggers_no_lookup(self):
         """The last lookup reads the whole email table; a portal user has no business causing that."""
         make_test_thread("fsc-find-portal")
@@ -743,6 +782,19 @@ class TestThroughTheRequestHandler(_ApiTestCase):
         )
         self.assertEqual((found["thread"]["name"], found["mirror"]["name"]), (thread.name, mirror.name))
         self.assertEqual(self._call("GET", "get_status", thread=thread.name)["mirror"]["name"], mirror.name)
+
+    def test_list_in_a_request_body_may_hold_entries_that_are_not_text(self):
+        """A JSON body carries a real list. The handler checks arguments against the annotations before the
+        function runs, and must leave it to the function to drop what is not a Message-ID."""
+        thread = make_test_thread("fsc-http-mixed", emails=0)
+        add_test_email(thread, 1, email_message_id="fsc-http-mixed@mail.example.com")
+        found = self._call(
+            "POST",
+            "find_thread",
+            thread_id="fsc-http-mixed-other",
+            message_ids=[None, 5, ["nested"], "<fsc-http-mixed@mail.example.com>"],
+        )
+        self.assertEqual(found["thread"]["name"], thread.name)
 
     def test_changing_a_mirror_works_over_post(self):
         thread = make_test_thread("fsc-http-write")

@@ -123,7 +123,7 @@ def build_slack_client_mock(**overrides):
 
     Configures the methods the FSC source code reaches for: chat.postMessage,
     chat.update, views.open, views.update, views.push, users.lookupByEmail,
-    users.list, conversations.list. Default returns are empty/successful;
+    users.list, conversations.list, conversations.info. Default returns are empty/successful;
     pass overrides as keyword args (e.g. users_lookupByEmail={"user": {...}})
     to set per-method return values.
     """
@@ -131,6 +131,10 @@ def build_slack_client_mock(**overrides):
     defaults = {
         "chat_postMessage": {"ok": True, "ts": "1700000000.000001"},
         "chat_update": {"ok": True, "ts": "1700000000.000001"},
+        "chat_getPermalink": {
+            "ok": True,
+            "permalink": f"https://example.slack.com/archives/{TEST_SLACK_CHANNEL_ID}/p1700000000000001",
+        },
         "views_open": {"ok": True},
         "views_update": {"ok": True},
         "views_push": {"ok": True},
@@ -140,6 +144,16 @@ def build_slack_client_mock(**overrides):
         },
         "users_list": {"ok": True, "members": []},
         "conversations_list": {"ok": True, "channels": []},
+        "conversations_info": {
+            "ok": True,
+            "channel": {
+                "id": TEST_SLACK_CHANNEL_ID,
+                "is_member": True,
+                "is_archived": False,
+                "is_ext_shared": False,
+                "is_pending_ext_shared": False,
+            },
+        },
     }
     defaults.update(overrides)
     for method_name, return_value in defaults.items():

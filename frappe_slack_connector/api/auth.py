@@ -10,7 +10,7 @@ from frappe_slack_connector.slack.app import SlackIntegration
 @frappe.whitelist()
 def connect_slack(user_email: str | None = None) -> None:
     """
-    Connect the Slack user to the given user email
+    Connect the Slack user to the given User (`user_email` is the User's ID, not an address)
     """
     if user_email is None:
         return send_http_response(_("User email is required"), status_code=400)

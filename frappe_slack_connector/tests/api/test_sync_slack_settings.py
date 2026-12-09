@@ -30,82 +30,99 @@ class TestSyncSlackData(IntegrationTestCase):
 
 
 class TestSyncSlackJob(IntegrationTestCase):
-    def test_inserts_user_meta_for_user_without_existing_row(self):
-        """sync_slack_job inserts a new User Meta row when the email matches a frappe User but no User Meta exists yet."""
-        mock_slack = MagicMock()
-        mock_slack.get_slack_users.return_value = {
-            "new@x.com": {"id": "U-NEW", "name": "new_user"},
-        }
-        mock_new_doc = MagicMock()
-        with (
-            patch(f"{SYNC_MODULE}.SlackIntegration", return_value=mock_slack),
-            patch(f"{SYNC_MODULE}.frappe.get_all", return_value=[]),
-            patch(
-                f"{SYNC_MODULE}.frappe.db.exists",
-                side_effect=lambda dt, key: dt == "User" and key == "new@x.com",
-            ),
-            patch(f"{SYNC_MODULE}.frappe.get_doc", return_value=mock_new_doc) as mock_get_doc,
-            patch(f"{SYNC_MODULE}.frappe.db.commit"),
-            patch(f"{SYNC_MODULE}.frappe.msgprint"),
+    """
+    The real queries, against rows on the site. Users get random IDs that
+    differ from their emails, as on v17, so a lookup that treats the User ID
+    as an email finds nothing. Fixtures are written with ``db_insert`` so no
+    controller runs; the class transaction rolls them back.
+    """
+
+    NEW_USER = "_t-fsc-sync-new"
+    OLD_USER = "_t-fsc-sync-old"
+    MISSING_USER = "_t-fsc-sync-missing"
+    NEW_EMAIL = "fsc-sync-new@example.com"
+    OLD_EMAIL = "fsc-sync-old@example.com"
+    MISSING_EMAIL = "fsc-sync-missing@example.com"
+    OLD_USER_META = "_T-FSC-SYNC-UM-OLD"
+    IN_SLACK = "_T-FSC-SYNC-EMP-IN"
+    NOT_IN_SLACK = "_T-FSC-SYNC-EMP-OUT"
+    NO_USER = "_T-FSC-SYNC-EMP-NOUSER"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        for user, email in (
+            (cls.NEW_USER, cls.NEW_EMAIL),
+            (cls.OLD_USER, cls.OLD_EMAIL),
+            (cls.MISSING_USER, cls.MISSING_EMAIL),
         ):
-            sync_slack_job(notify=False)
-        # Verify the new-doc dict shape for User Meta insert.
-        insert_calls = [c for c in mock_get_doc.call_args_list if c.args[0].get("doctype") == "User Meta"]
-        self.assertEqual(len(insert_calls), 1)
-        doc_data = insert_calls[0].args[0]
-        self.assertEqual(doc_data["user"], "new@x.com")
-        self.assertEqual(doc_data["custom_slack_userid"], "U-NEW")
-        mock_new_doc.insert.assert_called_once_with(ignore_permissions=True)
+            frappe.get_doc(
+                {"doctype": "User", "name": user, "email": email, "first_name": user, "enabled": 1}
+            ).db_insert()
+        frappe.get_doc(
+            {"doctype": "User Meta", "name": cls.OLD_USER_META, "user": cls.OLD_USER, "custom_slack_userid": "U-OLD"}
+        ).db_insert()
+        company = frappe.defaults.get_global_default("company")
+        for employee, user in ((cls.IN_SLACK, cls.OLD_USER), (cls.NOT_IN_SLACK, cls.MISSING_USER), (cls.NO_USER, None)):
+            frappe.get_doc(
+                {
+                    "doctype": "Employee",
+                    "name": employee,
+                    "first_name": employee,
+                    "employee_name": employee,
+                    "user_id": user,
+                    "status": "Active",
+                    "company": company,
+                    "gender": "Other",
+                    "date_of_birth": "1990-01-01",
+                    "date_of_joining": "2020-01-01",
+                }
+            ).db_insert()
 
-    def test_updates_existing_user_meta_row_via_db_set_value(self):
-        """When User Meta already exists for the email, sync_slack_job updates it via db.set_value (no insert)."""
+    def _run(self, slack_users, notify=False):
         mock_slack = MagicMock()
-        mock_slack.get_slack_users.return_value = {
-            "old@x.com": {"id": "U-OLD-NEW", "name": "old_user"},
-        }
-        existing_user_metas = [frappe._dict({"name": "UM-001", "user": "old@x.com"})]
-
-        # sync_slack_job calls frappe.get_all twice (User Meta + Employee). Route by doctype
-        # so the Employee branch sees an empty list and doesn't fall into the error-handling path.
-        def get_all_router(doctype, *args, **kwargs):
-            if doctype == "User Meta":
-                return existing_user_metas
-            if doctype == "Employee":
-                return [frappe._dict({"user_id": "old@x.com", "employee_name": "Old"})]
-            return []
-
-        mock_new_doc = MagicMock()
+        mock_slack.get_slack_users.return_value = slack_users
         with (
             patch(f"{SYNC_MODULE}.SlackIntegration", return_value=mock_slack),
-            patch(f"{SYNC_MODULE}.frappe.get_all", side_effect=get_all_router),
-            patch(f"{SYNC_MODULE}.frappe.db.set_value") as mock_set_value,
-            patch(f"{SYNC_MODULE}.frappe.get_doc", return_value=mock_new_doc),
             patch(f"{SYNC_MODULE}.frappe.db.commit"),
-            patch(f"{SYNC_MODULE}.frappe.msgprint"),
+            patch(f"{SYNC_MODULE}.frappe.msgprint") as mock_msgprint,
             patch(f"{SYNC_MODULE}.generate_error_log") as mock_log,
         ):
-            sync_slack_job(notify=False)
-        mock_set_value.assert_called_once()
-        # Update path was taken; the User Meta insert helper on mock_new_doc was not invoked.
-        mock_new_doc.insert.assert_not_called()
-        # And the error-handling path was not triggered.
-        mock_log.assert_not_called()
+            sync_slack_job(notify=notify)
+        return mock_msgprint, mock_log
+
+    def _logs(self, mock_log, title):
+        return [c for c in mock_log.call_args_list if c.kwargs.get("title") == title]
+
+    def test_inserts_user_meta_for_user_without_existing_row(self):
+        """A Slack user whose email matches a User without User Meta gets a new row, linked by the User's ID."""
+        self._run({self.NEW_EMAIL: {"id": "U-NEW", "name": "new_user"}})
+        row = frappe.db.get_value("User Meta", {"user": self.NEW_USER}, ["custom_slack_userid"], as_dict=True)
+        self.assertIsNotNone(row)
+        self.assertEqual(row.custom_slack_userid, "U-NEW")
+
+    def test_updates_existing_user_meta_row(self):
+        """A Slack user whose User already has User Meta updates that row instead of inserting another."""
+        _, mock_log = self._run({self.OLD_EMAIL: {"id": "U-OLD-NEW", "name": "old_user"}})
+        self.assertEqual(
+            frappe.get_all("User Meta", filters={"user": self.OLD_USER}, pluck="custom_slack_userid"), ["U-OLD-NEW"]
+        )
+        self.assertFalse(self._logs(mock_log, "Users not found in ERPNext"))
+
+    def test_reports_active_employees_whose_user_email_is_not_in_slack(self):
+        """Employees are matched to Slack through their User's email: the one in Slack is not reported, the one whose
+        User is missing from Slack and the one without a User are."""
+        _, mock_log = self._run({self.OLD_EMAIL: {"id": "U-OLD", "name": "old_user"}})
+        logs = self._logs(mock_log, "Employees not found in Slack")
+        self.assertEqual(len(logs), 1)
+        message = logs[0].kwargs["message"]
+        self.assertNotIn(self.IN_SLACK, message)
+        self.assertIn(self.NOT_IN_SLACK, message)
+        self.assertIn(self.NO_USER, message)
 
     def test_msgprints_realtime_success_when_notify_true(self):
         """When notify=True, sync_slack_job emits a realtime msgprint after a successful sync."""
-        mock_slack = MagicMock()
-        mock_slack.get_slack_users.return_value = {
-            "x@y.com": {"id": "U", "name": "x"},
-        }
-        with (
-            patch(f"{SYNC_MODULE}.SlackIntegration", return_value=mock_slack),
-            patch(f"{SYNC_MODULE}.frappe.get_all", return_value=[]),
-            patch(f"{SYNC_MODULE}.frappe.db.exists", return_value=False),
-            patch(f"{SYNC_MODULE}.frappe.db.commit"),
-            patch(f"{SYNC_MODULE}.frappe.msgprint") as mock_msgprint,
-        ):
-            sync_slack_job(notify=True)
-        # At least one realtime success msgprint should have fired.
+        mock_msgprint, _ = self._run({"fsc-sync-nobody@example.com": {"id": "U", "name": "x"}}, notify=True)
         realtime_calls = [
             c for c in mock_msgprint.call_args_list if c.kwargs.get("realtime") and c.kwargs.get("indicator") == "green"
         ]

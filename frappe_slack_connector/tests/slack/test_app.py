@@ -236,11 +236,11 @@ class TestGetSlackUser(IntegrationTestCase):
         client.users_lookupByEmail.assert_not_called()
 
     def test_calls_api_when_check_meta_false_and_from_api_true(self):
-        """get_slack_user(check_meta=False, from_api=True) calls users_lookupByEmail directly."""
+        """get_slack_user(check_meta=False, from_api=True) calls users_lookupByEmail directly, with the User's email."""
         client = build_slack_client_mock()
         slack = _build_integration(client)
-        slack.get_slack_user(user_email="other@x.com", check_meta=False, from_api=True)
-        client.users_lookupByEmail.assert_called_once_with(email="other@x.com")
+        slack.get_slack_user(user_email=TEST_USER, check_meta=False, from_api=True)
+        client.users_lookupByEmail.assert_called_once_with(email=frappe.db.get_value("User", TEST_USER, "email"))
 
     def test_returns_none_when_no_meta_and_from_api_false(self):
         """get_slack_user(check_meta=True, from_api=False) returns None when no User Meta exists."""

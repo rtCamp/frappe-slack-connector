@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 import frappe
+import frappe.share
 from frappe.desk.form.load import getdoc
 from frappe.tests import IntegrationTestCase
 
@@ -17,8 +18,9 @@ class TestMirrorFormThreadLink(IntegrationTestCase):
     """The mirror form links to its email thread only for someone who can open that thread."""
 
     def setUp(self):
+        # Only a System Manager reads a mirror, so that is who the form answers
         self.user = make_test_user(TEST_USER)
-        self.user.add_roles("Desk User")
+        self.user.add_roles("System Manager")
 
     def answer_for(self, mirror) -> bool:
         """What the form is told when the mirror is loaded by the current user."""
@@ -30,10 +32,27 @@ class TestMirrorFormThreadLink(IntegrationTestCase):
         thread = make_test_thread("fsc-form-load")
         mirror = make_test_mirror(thread.name)
         getdoc(MIRROR, mirror.name)
-        self.assertIs(frappe.response.docs[0].get_onload(FLAG), True)
+        loaded = frappe.response.docs[-1]
+        self.assertEqual((loaded.doctype, loaded.name), (MIRROR, mirror.name))
+        self.assertIs(loaded.get_onload(FLAG), True)
 
     def test_someone_on_the_thread_may_open_it(self):
         thread = make_test_thread("fsc-form-involved", involved_users=[{"account": TEST_USER}])
+        mirror = make_test_mirror(thread.name)
+        with as_user(TEST_USER):
+            self.assertIs(self.answer_for(mirror), True)
+
+    def test_someone_who_reads_the_linked_record_may_open_it(self):
+        """The Gmail Thread app lets in a reader of the record the thread is linked to."""
+        todo = frappe.get_doc({"doctype": "ToDo", "description": "fsc form link"}).insert()
+        thread = make_test_thread("fsc-form-linked", reference_doctype="ToDo", reference_name=todo.name)
+        mirror = make_test_mirror(thread.name)
+        with as_user(TEST_USER):
+            self.assertIs(self.answer_for(mirror), True)
+
+    def test_someone_the_thread_is_shared_with_may_open_it(self):
+        thread = make_test_thread("fsc-form-shared")
+        frappe.share.add("Gmail Thread", thread.name, TEST_USER, read=1)
         mirror = make_test_mirror(thread.name)
         with as_user(TEST_USER):
             self.assertIs(self.answer_for(mirror), True)
@@ -62,9 +81,11 @@ class TestMirrorFormThreadLink(IntegrationTestCase):
         )
         mirror = make_test_mirror(thread.name)
         frappe.clear_messages()
+        frappe.msgprint("said before the form asked")
         with as_user(TEST_USER):
             self.assertIs(self.answer_for(mirror), False)
-        self.assertEqual(frappe.get_message_log(), [])
+        # Only the complaint about the missing record is taken back
+        self.assertEqual([m["message"] for m in frappe.get_message_log()], ["said before the form asked"])
 
     def test_without_the_gmail_app_nothing_can_be_opened(self):
         thread = make_test_thread("fsc-form-no-app")

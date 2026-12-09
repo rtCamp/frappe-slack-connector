@@ -32,20 +32,19 @@ def sync_slack_job(notify: bool = False):
             return
 
         # Slack users are keyed by email; User Meta links to the User's ID, so map one to the other
-        users_by_email = {
-            user.email.lower(): user.name
-            for user in frappe.get_all(
-                "User", filters={"email": ["in", list(slack_users.keys())]}, fields=["name", "email"]
-            )
-        }
-
-        # Batch fetch all existing User Meta records
-        existing_user_metas = frappe.get_all(
-            "User Meta",
-            filters={"user": ["in", list(users_by_email.values())]},
-            fields=["name", "user"],
+        User = frappe.qb.DocType("User")
+        UserMeta = frappe.qb.DocType("User Meta")
+        slack_emails = list(slack_users)
+        rows = (
+            frappe.qb.from_(User)
+            .left_join(UserMeta)
+            .on(UserMeta.user == User.name)
+            .select(User.name, User.email, UserMeta.name.as_("user_meta"))
+            .where(User.email.isin(slack_emails))
+            .run(as_dict=True)
         )
-        user_meta_map = {um.user: um.name for um in existing_user_metas}
+        users_by_email = {row.email.lower(): row.name for row in rows}
+        user_meta_map = {row.name: row.user_meta for row in rows if row.user_meta}
 
         # Check Users in Slack but not in ERPNext
         users_not_found = []
@@ -85,26 +84,16 @@ def sync_slack_job(notify: bool = False):
             frappe.msgprint(_("Slack data synced successfully"), realtime=True, indicator="green")
 
         # Check and display employees in ERPNext but not in Slack
-        employees = frappe.get_all(
-            "Employee",
-            filters={"status": "Active"},
-            fields=["user_id", "employee_name"],
+        Employee = frappe.qb.DocType("Employee")
+        unset_employees = (
+            frappe.qb.from_(Employee)
+            .left_join(User)
+            .on(User.name == Employee.user_id)
+            .select(Employee.employee_name)
+            .where(Employee.status == "Active")
+            .where(User.email.isnull() | User.email.notin(slack_emails))
+            .run(pluck=True)
         )
-
-        employee_emails = dict(
-            frappe.get_all(
-                "User",
-                filters={"name": ["in", [emp.user_id for emp in employees if emp.user_id]]},
-                fields=["name", "email"],
-                as_list=True,
-            )
-        )
-        slack_emails = {email.lower() for email in slack_users}
-        unset_employees = [
-            emp.employee_name
-            for emp in employees
-            if (employee_emails.get(emp.user_id) or "").lower() not in slack_emails
-        ]
 
         if users_not_found:
             if notify:

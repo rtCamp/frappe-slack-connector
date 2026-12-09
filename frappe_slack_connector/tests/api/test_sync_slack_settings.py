@@ -31,19 +31,21 @@ class TestSyncSlackData(IntegrationTestCase):
 
 class TestSyncSlackJob(IntegrationTestCase):
     def test_inserts_user_meta_for_user_without_existing_row(self):
-        """sync_slack_job inserts a new User Meta row when the email matches a frappe User but no User Meta exists yet."""
+        """sync_slack_job inserts a new User Meta row for the User whose email matches, linked by the User's ID."""
         mock_slack = MagicMock()
         mock_slack.get_slack_users.return_value = {
             "new@x.com": {"id": "U-NEW", "name": "new_user"},
         }
+
+        def get_all_router(doctype, *args, **kwargs):
+            if doctype == "User" and "email" in kwargs.get("filters", {}):
+                return [frappe._dict({"name": "u-new", "email": "new@x.com"})]
+            return []
+
         mock_new_doc = MagicMock()
         with (
             patch(f"{SYNC_MODULE}.SlackIntegration", return_value=mock_slack),
-            patch(f"{SYNC_MODULE}.frappe.get_all", return_value=[]),
-            patch(
-                f"{SYNC_MODULE}.frappe.db.exists",
-                side_effect=lambda dt, key: dt == "User" and key == "new@x.com",
-            ),
+            patch(f"{SYNC_MODULE}.frappe.get_all", side_effect=get_all_router),
             patch(f"{SYNC_MODULE}.frappe.get_doc", return_value=mock_new_doc) as mock_get_doc,
             patch(f"{SYNC_MODULE}.frappe.db.commit"),
             patch(f"{SYNC_MODULE}.frappe.msgprint"),
@@ -53,25 +55,29 @@ class TestSyncSlackJob(IntegrationTestCase):
         insert_calls = [c for c in mock_get_doc.call_args_list if c.args[0].get("doctype") == "User Meta"]
         self.assertEqual(len(insert_calls), 1)
         doc_data = insert_calls[0].args[0]
-        self.assertEqual(doc_data["user"], "new@x.com")
+        self.assertEqual(doc_data["user"], "u-new")
         self.assertEqual(doc_data["custom_slack_userid"], "U-NEW")
         mock_new_doc.insert.assert_called_once_with(ignore_permissions=True)
 
     def test_updates_existing_user_meta_row_via_db_set_value(self):
-        """When User Meta already exists for the email, sync_slack_job updates it via db.set_value (no insert)."""
+        """When User Meta already exists for the email's User, sync_slack_job updates it via db.set_value (no insert)."""
         mock_slack = MagicMock()
         mock_slack.get_slack_users.return_value = {
             "old@x.com": {"id": "U-OLD-NEW", "name": "old_user"},
         }
-        existing_user_metas = [frappe._dict({"name": "UM-001", "user": "old@x.com"})]
+        existing_user_metas = [frappe._dict({"name": "UM-001", "user": "u-old"})]
 
-        # sync_slack_job calls frappe.get_all twice (User Meta + Employee). Route by doctype
-        # so the Employee branch sees an empty list and doesn't fall into the error-handling path.
+        # Route frappe.get_all by doctype: the User found by email, its User Meta, the Employee,
+        # and the Employee's User email, so the Employee branch doesn't hit the error-handling path.
         def get_all_router(doctype, *args, **kwargs):
+            if doctype == "User":
+                if "email" in kwargs.get("filters", {}):
+                    return [frappe._dict({"name": "u-old", "email": "old@x.com"})]
+                return [("u-old", "old@x.com")]
             if doctype == "User Meta":
                 return existing_user_metas
             if doctype == "Employee":
-                return [frappe._dict({"user_id": "old@x.com", "employee_name": "Old"})]
+                return [frappe._dict({"user_id": "u-old", "employee_name": "Old"})]
             return []
 
         mock_new_doc = MagicMock()
@@ -86,6 +92,7 @@ class TestSyncSlackJob(IntegrationTestCase):
         ):
             sync_slack_job(notify=False)
         mock_set_value.assert_called_once()
+        self.assertEqual(mock_set_value.call_args.args[:2], ("User Meta", "UM-001"))
         # Update path was taken; the User Meta insert helper on mock_new_doc was not invoked.
         mock_new_doc.insert.assert_not_called()
         # And the error-handling path was not triggered.

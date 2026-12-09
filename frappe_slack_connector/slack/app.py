@@ -104,9 +104,10 @@ class SlackIntegration:
         from_api: bool = False,
     ) -> dict | None:
         """
-        Get the Slack user for the given user email.
+        Get the Slack user for the given User (`user_email` is the User's ID, not an address).
         First checks the User Meta for slack details. If not found, it will
-        only fetch from the Slack API if `from_api` is True.
+        only fetch from the Slack API if `from_api` is True, looking the user up
+        by their `User.email`.
         """
         if not user_email and not employee_id:
             raise ValueError("Either user_email or employee_id is required")
@@ -116,7 +117,9 @@ class SlackIntegration:
         try:
             if from_api and not check_meta:
                 if employee_id:
-                    user_email = get_user_meta(employee_id=employee_id).user
+                    user_email = frappe.get_cached_value("User", get_user_meta(employee_id=employee_id).user, "email")
+                else:
+                    user_email = frappe.get_cached_value("User", user_email, "email")
                 if user_email:
                     slack_user = self.slack_app.client.users_lookupByEmail(email=user_email)
                     return {
@@ -137,7 +140,8 @@ class SlackIntegration:
             if not from_api:
                 return None
 
-            slack_email = user_meta.user if user_meta else user_email
+            user = user_meta.user if user_meta else user_email
+            slack_email = frappe.get_cached_value("User", user, "email") if user else None
             if not slack_email:
                 return None
 

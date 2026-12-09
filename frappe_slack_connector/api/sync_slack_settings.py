@@ -31,10 +31,18 @@ def sync_slack_job(notify: bool = False):
                 frappe.msgprint(_("No Slack users found"), realtime=True, indicator="orange")
             return
 
+        # Slack users are keyed by email; User Meta links to the User's ID, so map one to the other
+        users_by_email = {
+            user.email.lower(): user.name
+            for user in frappe.get_all(
+                "User", filters={"email": ["in", list(slack_users.keys())]}, fields=["name", "email"]
+            )
+        }
+
         # Batch fetch all existing User Meta records
         existing_user_metas = frappe.get_all(
             "User Meta",
-            filters={"user": ["in", list(slack_users.keys())]},
+            filters={"user": ["in", list(users_by_email.values())]},
             fields=["name", "user"],
         )
         user_meta_map = {um.user: um.name for um in existing_user_metas}
@@ -42,32 +50,31 @@ def sync_slack_job(notify: bool = False):
         # Check Users in Slack but not in ERPNext
         users_not_found = []
         for email, slack_details in slack_users.items():
+            user = users_by_email.get(email.lower())
             try:
-                if email in user_meta_map:
+                if user in user_meta_map:
                     # Update existing User Meta using set_value (faster than get_doc + save)
                     frappe.db.set_value(
                         "User Meta",
-                        user_meta_map[email],
+                        user_meta_map[user],
                         {
                             "custom_slack_userid": slack_details["id"],
                             "custom_slack_username": slack_details["name"],
                         },
                         update_modified=True,
                     )
+                elif user:
+                    user_meta = frappe.get_doc(
+                        {
+                            "doctype": "User Meta",
+                            "user": user,
+                            "custom_slack_userid": slack_details["id"],
+                            "custom_slack_username": slack_details["name"],
+                        }
+                    )
+                    user_meta.insert(ignore_permissions=True)
                 else:
-                    # Create new User Meta - check if user exists first
-                    if frappe.db.exists("User", email):
-                        user_meta = frappe.get_doc(
-                            {
-                                "doctype": "User Meta",
-                                "user": email,
-                                "custom_slack_userid": slack_details["id"],
-                                "custom_slack_username": slack_details["name"],
-                            }
-                        )
-                        user_meta.insert(ignore_permissions=True)
-                    else:
-                        users_not_found.append((email, "User not found in ERPNext"))
+                    users_not_found.append((email, "User not found in ERPNext"))
             except Exception as e:
                 users_not_found.append((email, str(e)))
 
@@ -84,7 +91,20 @@ def sync_slack_job(notify: bool = False):
             fields=["user_id", "employee_name"],
         )
 
-        unset_employees = [emp.employee_name for emp in employees if slack_users.get(emp.user_id) is None]
+        employee_emails = dict(
+            frappe.get_all(
+                "User",
+                filters={"name": ["in", [emp.user_id for emp in employees if emp.user_id]]},
+                fields=["name", "email"],
+                as_list=True,
+            )
+        )
+        slack_emails = {email.lower() for email in slack_users}
+        unset_employees = [
+            emp.employee_name
+            for emp in employees
+            if (employee_emails.get(emp.user_id) or "").lower() not in slack_emails
+        ]
 
         if users_not_found:
             if notify:

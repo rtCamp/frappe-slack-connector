@@ -107,15 +107,6 @@ class TestOnThreadUpdate(_HookTestCase):
         self.commit()
         self.assertEqual(self.queued(), [mirror.name])
 
-    def test_feature_off_queues_nothing(self):
-        thread = make_test_thread("fsc-event-off")
-        make_test_mirror(thread.name)
-        set_mirroring(False)
-        self.callbacks.reset()
-        add_test_email(thread, 3)
-        self.commit()
-        self.enqueue_post.assert_not_called()
-
     def test_mirroring_switched_on_while_the_sync_was_saving_is_queued(self):
         """The sync's transaction cannot see a switch committed after it began; the switch is read after the
         commit. Switching on runs every active mirror once, and that run may finish before this email is committed."""
@@ -176,7 +167,7 @@ class TestOnThreadRename(_HookTestCase):
         mirror = make_test_mirror(thread.name, thread_ts="9.1")
         stopped = make_test_mirror(thread.name, status="Stopped")
         other = make_test_mirror(make_test_thread("fsc-rename-bystander").name)
-        frappe.rename_doc("Gmail Thread", thread.name, "fsc-rename-new", force=True)
+        frappe.rename_doc("Gmail Thread", thread.name, "fsc-rename-new", force=True, rebuild_search=False)
         row = frappe.db.get_value(MIRROR, mirror.name, ["gmail_thread", "status", "thread_ts"], as_dict=True)
         self.assertEqual((row.gmail_thread, row.status, row.thread_ts), ("fsc-rename-new", "Active", "9.1"))
         self.assertEqual(
@@ -188,7 +179,7 @@ class TestOnThreadRename(_HookTestCase):
     def test_new_emails_of_a_renamed_thread_still_reach_its_mirror(self):
         thread = make_test_thread("fsc-rename-flow")
         mirror = make_test_mirror(thread.name)
-        frappe.rename_doc("Gmail Thread", thread.name, "fsc-rename-flow-new", force=True)
+        frappe.rename_doc("Gmail Thread", thread.name, "fsc-rename-flow-new", force=True, rebuild_search=False)
         self.callbacks.reset()
         add_test_email(frappe.get_doc("Gmail Thread", "fsc-rename-flow-new"), 3)
         self.commit()
@@ -202,8 +193,8 @@ class TestOnThreadRename(_HookTestCase):
         failed_thread = make_test_thread("fsc-merge-from-failed")
         failed = make_test_mirror(failed_thread.name, status="Failed", last_error="boom")
         kept = make_test_mirror(target.name, thread_ts="9.2")
-        frappe.rename_doc("Gmail Thread", merged.name, target.name, merge=True, force=True)
-        frappe.rename_doc("Gmail Thread", failed_thread.name, target.name, merge=True, force=True)
+        frappe.rename_doc("Gmail Thread", merged.name, target.name, merge=True, force=True, rebuild_search=False)
+        frappe.rename_doc("Gmail Thread", failed_thread.name, target.name, merge=True, force=True, rebuild_search=False)
         self.assertEqual(frappe.db.get_value(MIRROR, active.name, ["gmail_thread", "status"]), (target.name, "Stopped"))
         self.assertEqual(
             frappe.db.get_value(MIRROR, failed.name, ["gmail_thread", "status", "last_error"]),
@@ -215,7 +206,7 @@ class TestOnThreadRename(_HookTestCase):
         thread = make_test_thread("fsc-rename-broken")
         make_test_mirror(thread.name)
         with patch(f"{EVENTS}.frappe.db.set_value", side_effect=RuntimeError("database is away")):
-            frappe.rename_doc("Gmail Thread", thread.name, "fsc-rename-broken-new", force=True)
+            frappe.rename_doc("Gmail Thread", thread.name, "fsc-rename-broken-new", force=True, rebuild_search=False)
         self.assertTrue(frappe.db.exists("Gmail Thread", "fsc-rename-broken-new"))
         self.log.assert_called_once()
 

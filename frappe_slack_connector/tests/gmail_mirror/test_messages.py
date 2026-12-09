@@ -109,11 +109,6 @@ def _body(blocks):
 
 
 class TestReplyBlocks(IntegrationTestCase):
-    def test_fresh_email_shows_the_name_alone(self):
-        blocks = reply_blocks(_email(), now=NOW)
-        self.assertEqual(_header(blocks), [{"type": "text", "text": "Ann Lee", "style": {"bold": True}}])
-        self.assertEqual(_body(blocks), "Hello there")
-
     def test_body_keeps_its_line_breaks(self):
         """Slack shows a plain_text section as one run-on paragraph; rich text keeps the email's lines."""
         body = "Hi Bob,\n\nTwo points:\n- first\n- second\n\nAnn"

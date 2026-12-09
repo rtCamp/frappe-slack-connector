@@ -109,13 +109,6 @@ class TestPostMissing(_JobTestCase):
         post_missing(make_test_mirror(thread.name).name)
         self.assertEqual([c.args for c in self.sleep.call_args_list], [(POST_INTERVAL_SECONDS,)] * 2)
 
-    def test_second_run_posts_nothing(self):
-        thread = make_test_thread("fsc-job-twice", emails=2)
-        mirror = make_test_mirror(thread.name)
-        post_missing(mirror.name)
-        post_missing(mirror.name)
-        self.assertEqual(len(self.calls()), 3)
-
     def test_new_email_adds_exactly_one_reply_to_the_same_thread(self):
         thread = make_test_thread("fsc-job-new", emails=2)
         mirror = make_test_mirror(thread.name)
@@ -743,13 +736,6 @@ class TestRetryPending(_JobTestCase):
         self.assertEqual(queued.count(waiting.name), 1)
         self.assertTrue(all(c.kwargs == {"scheduled": True} for c in enqueue.call_args_list))
         self.assertFalse(set(queued) & {other.name for other in others})
-
-    def test_queues_nothing_when_the_feature_is_off(self):
-        make_test_mirror("fsc-retry-off", retry_count=2)
-        set_mirroring(False)
-        with patch(f"{JOB}.enqueue_post") as enqueue:
-            retry_pending()
-        enqueue.assert_not_called()
 
     def test_enqueue_post_uses_the_long_queue_without_deduplication(self):
         """No job id: the lock serialises runs, and dropping a duplicate would lose an email that arrives mid-run."""

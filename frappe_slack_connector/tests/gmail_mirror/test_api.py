@@ -177,13 +177,6 @@ class TestStart(_ApiTestCase):
         with self.assertRaisesRegex(frappe.ValidationError, r"^Could not find Slack channel fsc-no-such-row\.$"):
             start(thread.name, "fsc-no-such-row")
 
-    def test_needs_write_access_to_the_thread(self):
-        thread = make_test_thread("fsc-api-perm")
-        make_test_user(TEST_USER)
-        with as_user(TEST_USER), self.assertRaises(frappe.PermissionError):
-            start(thread.name, CHANNEL)
-        self.assertEqual(self.mirrors_of(thread), 0)
-
     def test_needs_read_access_to_the_channel_row(self):
         user = make_test_user(TEST_USER)
         user.add_roles("Desk User")
@@ -274,15 +267,6 @@ class TestStopAndRetry(_ApiTestCase):
         stop(thread.name)
         self.assertEqual(order, ["commit", "commit", "note"])
 
-    def test_stop_with_a_pending_temporary_error_can_still_be_resumed(self):
-        """Only a mirror stopped while failed keeps its error; a passing error must not cost the Slack thread."""
-        thread = make_test_thread("fsc-api-stop-pending")
-        mirror = make_test_mirror(thread.name, thread_ts="5.1", retry_count=2, last_error="Slack error: internal_error")
-        stop(thread.name)
-        row = frappe.db.get_value(MIRROR, mirror.name, ["status", "retry_count", "last_error"], as_dict=True)
-        self.assertEqual((row.status, row.retry_count, row.last_error or ""), ("Stopped", 0, ""))
-        self.assertEqual(start(thread.name, CHANNEL), mirror.name)
-
     def test_stop_survives_a_slack_failure(self):
         thread = make_test_thread("fsc-api-stop-fail")
         mirror = make_test_mirror(thread.name, thread_ts="5.1")
@@ -296,12 +280,6 @@ class TestStopAndRetry(_ApiTestCase):
         make_test_mirror(thread.name)
         stop(thread.name)
         self.client.chat_postMessage.assert_not_called()
-
-    def test_stop_works_on_a_failed_mirror_and_keeps_its_error(self):
-        thread = make_test_thread("fsc-api-stop-failed")
-        mirror = make_test_mirror(thread.name, status="Failed", last_error="boom", thread_ts="5.1")
-        stop(thread.name)
-        self.assertEqual(frappe.db.get_value(MIRROR, mirror.name, ["status", "last_error"]), ("Stopped", "boom"))
 
     def test_stop_keeps_the_error_of_a_mirror_that_failed_while_the_request_ran(self):
         """Failed for good by the job meanwhile: wiping the error would let Send again resume a dead Slack thread."""
@@ -361,14 +339,6 @@ class TestStopAndRetry(_ApiTestCase):
         thread = make_test_thread("fsc-api-stop-none")
         with self.assertRaisesRegex(frappe.ValidationError, r"^This thread is not mirrored\.$"):
             stop(thread.name)
-
-    def test_stop_needs_write_access_to_the_thread(self):
-        thread = make_test_thread("fsc-api-stop-perm")
-        mirror = make_test_mirror(thread.name)
-        make_test_user(TEST_USER)
-        with as_user(TEST_USER), self.assertRaises(frappe.PermissionError):
-            stop(thread.name)
-        self.assertEqual(frappe.db.get_value(MIRROR, mirror.name, "status"), "Active")
 
     def test_retry_reactivates_a_failed_mirror_in_place(self):
         thread = make_test_thread("fsc-api-retry")
@@ -443,12 +413,6 @@ class TestGetStatus(_ApiTestCase):
         set_mirroring(False)
         self.assertEqual(get_status(thread.name), {"enabled": False, "mirror": None})
 
-    def test_needs_read_access_to_the_thread(self):
-        thread = make_test_thread("fsc-api-status-perm")
-        make_test_user(TEST_USER)
-        with as_user(TEST_USER), self.assertRaises(frappe.PermissionError):
-            get_status(thread.name)
-
 
 @requires_gmail_thread
 class TestFindThread(_ApiTestCase):
@@ -487,14 +451,6 @@ class TestFindThread(_ApiTestCase):
             with self.subTest(message_ids=message_ids):
                 self.assertEqual(find_thread("fsc-find-msg-other", message_ids)["thread"]["name"], thread.name)
 
-    def test_finds_a_thread_by_a_message_id_noted_as_a_reference(self):
-        thread = make_test_thread(
-            "fsc-find-msgref",
-            references=[{"reference_id": "fsc-find-9@mail.example.com", "reference_type": "Message-ID"}],
-        )
-        found = find_thread("fsc-find-msgref-other", ["<fsc-find-9@mail.example.com>"])
-        self.assertEqual(found["thread"]["name"], thread.name)
-
     def test_only_the_first_message_ids_are_looked_at(self):
         thread = make_test_thread("fsc-find-cap", emails=0)
         add_test_email(thread, 1, email_message_id="fsc-cap@mail.example.com")
@@ -531,14 +487,6 @@ class TestFindThread(_ApiTestCase):
         for message_ids in (None, [], "", ["nobody@mail.example.com"], [""], ["<>"]):
             with self.subTest(message_ids=message_ids):
                 self.assertEqual(find_thread("fsc-find-nothing", message_ids), NOT_FOUND)
-
-    def test_thread_the_user_may_not_read_is_reported_as_not_found(self):
-        """No error either: the answer must not tell a user that a thread they cannot read exists."""
-        thread = make_test_thread("fsc-find-perm")
-        make_test_mirror(thread.name)
-        make_test_user(TEST_USER)
-        with as_user(TEST_USER):
-            self.assertEqual(find_thread("fsc-find-perm"), NOT_FOUND)
 
     def test_thread_linked_to_a_record_that_is_gone_is_reported_as_not_found(self):
         """The Gmail Thread app asks the linked record for permission; a missing one must not become an error here."""

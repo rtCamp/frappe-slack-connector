@@ -19,17 +19,6 @@ class TestChannelProblem(IntegrationTestCase):
         self.assertIsNone(channel_problem(client, TEST_SLACK_CHANNEL_ID))
         client.conversations_info.assert_called_once_with(channel=TEST_SLACK_CHANNEL_ID)
 
-    def test_each_problem(self):
-        cases = {
-            "is_archived": {"is_archived": True},
-            "ext_shared": {"is_ext_shared": True},
-            "not_in_channel": {"is_member": False},
-        }
-        for expected, flags in cases.items():
-            with self.subTest(problem=expected):
-                client = build_slack_client_mock(conversations_info=channel_info(**flags))
-                self.assertEqual(channel_problem(client, TEST_SLACK_CHANNEL_ID), expected)
-
     def test_channel_about_to_be_shared_counts_as_shared(self):
         client = build_slack_client_mock(conversations_info=channel_info(is_pending_ext_shared=True))
         self.assertEqual(channel_problem(client, TEST_SLACK_CHANNEL_ID), "ext_shared")

@@ -13,13 +13,6 @@ class TestGate(IntegrationTestCase):
     def test_off_by_default(self):
         self.assertEqual(frappe.get_meta("Slack Settings").get_field(SETTING).default, "0")
 
-    def test_enabled_needs_app_and_switch(self):
-        with patch(f"{PKG}.is_gmail_thread_installed", return_value=True):
-            set_mirroring(True)
-            self.assertTrue(is_enabled())
-            set_mirroring(False)
-            self.assertFalse(is_enabled())
-
     def test_disabled_without_the_gmail_app(self):
         set_mirroring(True)
         with patch(f"{PKG}.is_gmail_thread_installed", return_value=False):

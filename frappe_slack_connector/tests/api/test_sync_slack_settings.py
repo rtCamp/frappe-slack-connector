@@ -187,7 +187,8 @@ class TestSyncEndpointsHttpMethod(IntegrationTestCase):
         """Both sync endpoints declare methods=["POST"] on @frappe.whitelist."""
         for fn in self.ENDPOINTS:
             with self.subTest(fn=fn.__name__):
-                self.assertEqual(frappe.allowed_http_methods_for_whitelisted_func[fn], ["POST"])
+                # Frappe stores the allowed methods as a list or a tuple, depending on its version.
+                self.assertEqual(list(frappe.allowed_http_methods_for_whitelisted_func[fn]), ["POST"])
 
     def test_get_is_rejected_before_any_job_is_enqueued(self):
         """A GET request fails the handler's HTTP-method check with PermissionError."""

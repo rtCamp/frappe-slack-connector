@@ -12,7 +12,7 @@ frappe.ui.form.on("User", {
   connect_slack: function (frm) {
     frappe.call({
       method: "frappe_slack_connector.api.auth.connect_slack",
-      args: { user_email: frappe.session.user_email },
+      args: { user_email: frappe.session.user },
       callback: function (response) {
         if (!response.exc) {
           frm.save();

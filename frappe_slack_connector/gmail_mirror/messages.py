@@ -5,8 +5,12 @@ Text taken from an email (subject, names, addresses, body, file names) is
 untrusted: it goes into ``plain_text`` objects or rich-text ``text`` elements,
 neither of which Slack parses, or into ``mrkdwn`` only after escaping and with
 ``verbatim`` set, so it can never become a mention, a link or formatting.
+
+The links in these messages are the connector's own: to the thread and its
+linked record in the ERP, and on a reply whose body was cut, to the thread.
 """
 
+import re
 from datetime import datetime
 
 import frappe
@@ -16,6 +20,8 @@ from frappe_slack_connector.helpers.str_utils import escape_slack_text
 
 # A long body is cut so one email does not flood the thread; Slack caps a header at 150 characters
 BODY_LIMIT = 2900
+# A cut goes back at most this far to end on a whole word; a longer word (a link, a token) is cut inside
+WORD_BACKOFF = 100
 HEADER_LIMIT = 150
 MAX_PARTICIPANTS = 10
 MAX_ATTACHMENT_NAMES = 10
@@ -25,7 +31,7 @@ OLD_EMAIL_SECONDS = 3600
 
 SEPARATOR = "  ·  "
 DATE_FORMAT = "d MMM yyyy, HH:mm"
-BODY_CUT_NOTE = "\n… (continued in the ERP)"
+BODY_CUT_NOTE = "continued in the ERP"
 STOPPED_TEXT = "Mirroring of this email thread was stopped."
 RESUMED_TEXT = "Mirroring of this email thread was resumed."
 
@@ -58,11 +64,19 @@ def _rich_text_block(elements: list[dict]) -> dict:
     return {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]}
 
 
-def _body(email) -> str:
+def _body(email) -> tuple[str, bool]:
+    """The email's text as posted, and whether it was cut short."""
     body = (email.plain_content or "").strip() or "(no text)"
-    if len(body) > BODY_LIMIT:
-        body = body[:BODY_LIMIT].rstrip() + BODY_CUT_NOTE
-    return body
+    if len(body) <= BODY_LIMIT:
+        return body, False
+    cut = body[:BODY_LIMIT]
+    if not body[BODY_LIMIT].isspace():
+        # The limit falls inside a word: end before it, unless the word is too long to fit anyway
+        # Any space counts, as for the check above: text made from HTML has non-breaking spaces
+        last_word = re.search(r"\s\S*\Z", cut)
+        if last_word and last_word.start() >= BODY_LIMIT - WORD_BACKOFF:
+            cut = cut[: last_word.start()]
+    return cut.rstrip(), True
 
 
 def _listed(items: list[str], limit: int) -> str:
@@ -130,7 +144,7 @@ def parent_blocks(doc) -> list[dict]:
 
 def reply_text(email) -> str:
     """Notification fallback for one email."""
-    return escape_slack_text(f"{_sender_name(email)}: {_body(email)[:150]}")
+    return escape_slack_text(f"{_sender_name(email)}: {_body(email)[0][:150]}")
 
 
 def reply_blocks(email, now: datetime | None = None) -> list[dict]:
@@ -139,7 +153,15 @@ def reply_blocks(email, now: datetime | None = None) -> list[dict]:
         header.append(_rich_text(SEPARATOR + format_datetime(email.date_and_time, DATE_FORMAT)))
     # The body is rich text too: Slack shows a plain_text section as one run-on
     # paragraph, while a rich-text element keeps the email's line breaks
-    blocks = [_rich_text_block(header), _rich_text_block([_rich_text(_body(email))])]
+    text, cut = _body(email)
+    body = [_rich_text(text)]
+    if cut:
+        # The only link on a reply: the rest of the email is in the ERP
+        body = [
+            _rich_text(text + "\n… "),
+            {"type": "link", "url": get_url_to_form("Gmail Thread", email.parent), "text": BODY_CUT_NOTE},
+        ]
+    blocks = [_rich_text_block(header), _rich_text_block(body)]
     names = _attachment_names(email)
     if names:
         blocks.append({"type": "context", "elements": [_plain(f"Attachments: {_listed(names, MAX_ATTACHMENT_NAMES)}")]})

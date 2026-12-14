@@ -4,7 +4,9 @@ import frappe
 from frappe.tests import IntegrationTestCase
 
 from frappe_slack_connector.gmail_mirror.messages import (
+    BODY_LIMIT,
     HEADER_LIMIT,
+    WORD_BACKOFF,
     parent_blocks,
     parent_text,
     reply_blocks,
@@ -21,6 +23,7 @@ NOW = frappe.utils.get_datetime("2026-01-05 10:30:00")
 def _email(**fields):
     base = dict(
         name="m1",
+        parent="t1",
         idx=1,
         sender="ann@example.com",
         sender_full_name="Ann Lee",
@@ -98,14 +101,25 @@ def _header_text(blocks):
     return "".join(element["text"] for element in _header(blocks))
 
 
-def _body(blocks):
-    """The text of a reply's second block: the email body, as one literal rich-text element."""
+def _body_elements(blocks):
     block = blocks[1]
     assert block["type"] == "rich_text", block
     (section,) = block["elements"]
-    (element,) = section["elements"]
+    return section["elements"]
+
+
+def _body(blocks):
+    """The text of a reply's second block: the email body, as one literal rich-text element."""
+    (element,) = _body_elements(blocks)
     assert element.keys() == {"type", "text"} and element["type"] == "text", element
     return element["text"]
+
+
+def _cut_body(blocks):
+    """A body that was cut: its literal text, and the link to the rest that follows it."""
+    text, link = _body_elements(blocks)
+    assert text.keys() == {"type", "text"} and text["type"] == "text", text
+    return text["text"], link
 
 
 class TestReplyBlocks(IntegrationTestCase):
@@ -124,7 +138,7 @@ class TestReplyBlocks(IntegrationTestCase):
             ],
         )
 
-    def test_no_link_on_a_reply(self):
+    def test_no_link_on_a_reply_that_is_not_cut(self):
         self.assertNotIn("http", json.dumps(reply_blocks(_email(), now=NOW)))
 
     def test_sender_falls_back_to_the_address_unchanged(self):
@@ -150,10 +164,59 @@ class TestReplyBlocks(IntegrationTestCase):
         blocks = reply_blocks(_email(sender=None, sender_full_name=None, date_and_time=None), now=NOW)
         self.assertEqual(_header_text(blocks), "Unknown sender")
 
-    def test_long_body_is_cut(self):
-        body = _body(reply_blocks(_email(plain_content="x" * 5000), now=NOW))
-        self.assertTrue(body.endswith("… (continued in the ERP)"))
-        self.assertLessEqual(len(body), 3000)
+    def test_long_body_is_cut_with_a_link_to_the_rest(self):
+        text, link = _cut_body(reply_blocks(_email(plain_content="x" * 5000), now=NOW))
+        # A single word longer than the limit can only be cut inside it
+        self.assertEqual(text, "x" * BODY_LIMIT + "\n… ")
+        self.assertEqual(
+            link,
+            {"type": "link", "url": frappe.utils.get_url_to_form("Gmail Thread", "t1"), "text": "continued in the ERP"},
+        )
+
+    def test_long_body_is_cut_after_a_whole_word(self):
+        words = "abcdefg " * 600
+        # The limit falls inside a word, so a plain cut would split it
+        self.assertNotEqual(words[BODY_LIMIT - 1], " ")
+        self.assertNotEqual(words[BODY_LIMIT], " ")
+        text, _link = _cut_body(reply_blocks(_email(plain_content=words), now=NOW))
+        kept = text.removesuffix("\n… ")
+        self.assertTrue(words.startswith(kept))
+        self.assertTrue(kept.endswith(" abcdefg"))
+        self.assertGreater(len(kept), BODY_LIMIT - len("abcdefg "))
+
+    def test_any_kind_of_space_ends_a_word(self):
+        """Text made from HTML has non-breaking spaces; stored plain text has CRLF line ends."""
+        for space in ("\n", "\r\n", "\t", "\xa0", "\u2009"):
+            with self.subTest(space=repr(space)):
+                words = f"abcdefg{space}" * 600
+                text, _link = _cut_body(reply_blocks(_email(plain_content=words), now=NOW))
+                kept = text.removesuffix("\n… ")
+                self.assertTrue(words.startswith(kept))
+                self.assertTrue(kept.endswith("abcdefg"))
+                self.assertGreater(len(kept), BODY_LIMIT - 10)
+
+    def test_a_space_right_at_the_limit_keeps_everything_before_it(self):
+        """The limit falls between two words: nothing is given up, though an earlier space is in reach."""
+        kept = "a" * (BODY_LIMIT - 50) + " " + "b" * 49
+        text, _link = _cut_body(reply_blocks(_email(plain_content=kept + " more words"), now=NOW))
+        self.assertEqual(text, kept + "\n… ")
+
+    def test_a_cut_goes_back_at_most_the_backoff_to_end_on_a_word(self):
+        """A word that would cost more than WORD_BACKOFF characters is cut inside instead."""
+        edge = BODY_LIMIT - WORD_BACKOFF
+        reachable = "x" * edge + " " + "y" * 2000
+        text, _link = _cut_body(reply_blocks(_email(plain_content=reachable), now=NOW))
+        self.assertEqual(text, "x" * edge + "\n… ")
+        too_far = "hi " + "x" * 5000
+        text, _link = _cut_body(reply_blocks(_email(plain_content=too_far), now=NOW))
+        self.assertEqual(text, too_far[:BODY_LIMIT] + "\n… ")
+
+    def test_notification_text_of_a_cut_body_has_no_note(self):
+        self.assertEqual(reply_text(_email(plain_content="w" * 5000)), "Ann Lee: " + "w" * 150)
+
+    def test_body_at_the_limit_is_not_cut(self):
+        body = "y" * BODY_LIMIT
+        self.assertEqual(_body(reply_blocks(_email(plain_content=body), now=NOW)), body)
 
     def test_attachment_names(self):
         data = json.dumps(

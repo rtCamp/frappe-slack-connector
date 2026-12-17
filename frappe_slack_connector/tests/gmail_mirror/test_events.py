@@ -236,7 +236,10 @@ class TestOnThreadRename(_HookTestCase):
         with patch(f"{EVENTS}.frappe.db.set_value", side_effect=RuntimeError("database is away")):
             frappe.rename_doc("Gmail Thread", thread.name, "fsc-rename-broken-new", force=True, rebuild_search=False)
         self.assertTrue(frappe.db.exists("Gmail Thread", "fsc-rename-broken-new"))
+        # What is logged says which thread's mirrors were left behind
         self.log.assert_called_once()
+        self.assertEqual(self.log.call_args.args, ("Gmail thread mirror: could not follow a renamed email thread",))
+        self.assertEqual(self.log.call_args.kwargs["message"], "fsc-rename-broken to fsc-rename-broken-new")
 
 
 @requires_gmail_thread

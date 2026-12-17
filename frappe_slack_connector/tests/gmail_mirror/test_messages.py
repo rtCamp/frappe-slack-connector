@@ -222,8 +222,15 @@ class TestReplyBlocks(IntegrationTestCase):
         data = json.dumps(
             [{"file_name": "plan.pdf", "file_doc_name": "F1"}, {"file_name": "<!here>.png", "file_doc_name": "F2"}]
         )
-        texts = _texts(reply_blocks(_email(attachments_data=data), now=NOW), "plain_text")
-        self.assertIn("Attachments: plan.pdf, <!here>.png", texts)
+        blocks = reply_blocks(_email(attachments_data=data), now=NOW)
+        # The whole block as Slack gets it: a block of another shape is refused, and the email with it
+        self.assertEqual(
+            blocks[-1],
+            {
+                "type": "context",
+                "elements": [{"type": "plain_text", "text": "Attachments: plan.pdf, <!here>.png", "emoji": False}],
+            },
+        )
 
     def test_unreadable_attachment_data_counts_as_none(self):
         for data in ("not json", json.dumps({"file_name": "x"}), []):

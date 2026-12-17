@@ -69,3 +69,14 @@ jobs:
         run: |
           bench --site test_site set-config allow_tests true
           bench --site test_site run-tests --app frappe_slack_connector
+
+      # The Gmail Thread app is optional. The run above covers a site without it (the
+      # Gmail thread mirror tests are skipped there); this one runs them against the real DocType
+      - name: Run tests with the Gmail Thread app
+        working-directory: /home/runner/frappe-bench
+        run: |
+          bench get-app frappe_gmail_thread https://github.com/rtCamp/frappe-gmail-thread --branch v1.3.1
+          bench --site test_site install-app frappe_gmail_thread
+          bench --site test_site run-tests --app frappe_slack_connector
+        env:
+          CI: "Yes"

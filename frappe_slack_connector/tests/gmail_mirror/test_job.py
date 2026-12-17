@@ -131,6 +131,16 @@ class TestPostMissing(_JobTestCase):
         post_missing(make_test_mirror(thread.name).name)
         self.assertEqual(frappe.db.get_value("Gmail Thread", thread.name, "modified"), before)
 
+    def test_a_run_leaves_the_time_the_mirror_was_last_started_or_stopped(self):
+        """ "modified" tells which of a thread's stopped mirrors was stopped last; what a run notes must not move it."""
+        thread = make_test_thread("fsc-job-modified", emails=2)
+        mirror = make_test_mirror(thread.name, retry_count=1, last_error="Slack error: internal_error")
+        frappe.db.set_value(MIRROR, mirror.name, "modified", "2026-01-01 10:00:00", update_modified=False)
+        post_missing(mirror.name)
+        state = _state(mirror.name)
+        self.assertEqual((state.thread_ts, state.retry_count, state.last_error or ""), ("1700000000.000001", 0, ""))
+        self.assertEqual(str(frappe.db.get_value(MIRROR, mirror.name, "modified")), "2026-01-01 10:00:00")
+
     def test_thread_without_emails_posts_only_the_parent(self):
         thread = make_test_thread("fsc-job-empty", emails=0)
         mirror = make_test_mirror(thread.name)
@@ -551,6 +561,15 @@ class TestFailures(_JobTestCase):
         self.assertEqual(_posted_keys(mirror.name), [f"fsc-job-resume-m{n}" for n in (1, 2, 3)])
         state = _state(mirror.name)
         self.assertEqual((state.status, state.retry_count, state.last_error or ""), ("Active", 0, ""))
+
+    def test_a_failed_run_leaves_the_time_the_mirror_was_last_started_or_stopped(self):
+        thread = make_test_thread("fsc-job-modified-failed", emails=1)
+        mirror = make_test_mirror(thread.name)
+        frappe.db.set_value(MIRROR, mirror.name, "modified", "2026-01-01 10:00:00", update_modified=False)
+        self.client.chat_postMessage.side_effect = api_error("internal_error")
+        post_missing(mirror.name)
+        self.assertEqual(_state(mirror.name).retry_count, 1)
+        self.assertEqual(str(frappe.db.get_value(MIRROR, mirror.name, "modified")), "2026-01-01 10:00:00")
 
     def test_failed_parent_post_is_retried_as_a_parent(self):
         thread = make_test_thread("fsc-job-parent", emails=1)

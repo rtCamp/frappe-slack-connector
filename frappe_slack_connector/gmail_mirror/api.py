@@ -19,6 +19,11 @@ from frappe_slack_connector.slack.app import CHANNEL_ID_PATTERN, SlackIntegratio
 START_LOCK_TIMEOUT = 10
 # "permalink" is the link to the Slack thread, empty until the job has posted its first message
 STATUS_FIELDS = ["name", "status", "channel_name", "last_error", "retry_count", "permalink"]
+# A thread's stopped mirrors, the one stopped last first. By "modified", not by "creation":
+# a mirror made earlier can be the one stopped last, after the thread went to another
+# channel and came back, or after two threads were merged. A stopped mirror's "modified"
+# is the time of its Stop: the job and a rename of the thread leave it alone
+STOPPED_LAST_FIRST = "modified desc, creation desc, name desc"
 # Entries of a list of Message-IDs looked at when finding a thread; a longer list is cut
 MAX_MESSAGE_IDS = 200
 # Threads read per lookup when finding a thread; the first one the user may read is taken
@@ -80,14 +85,14 @@ def _post_note(mirror, text: str, blocks: list[dict]) -> None:
 
 
 def _shown_mirror(thread: str) -> dict | None:
-    """The mirror a user is shown for the thread: the live one, else the last stopped one."""
+    """The mirror a user is shown for the thread: the live one, else the one stopped last."""
     mirror = _live_mirror(thread, STATUS_FIELDS)
     if not mirror:
         stopped = frappe.get_all(
             MIRROR,
             filters={"gmail_thread": thread, "status": "Stopped"},
             fields=STATUS_FIELDS,
-            order_by="creation desc, name desc",
+            order_by=STOPPED_LAST_FIRST,
             limit=1,
         )
         mirror = stopped[0] if stopped else None
@@ -258,16 +263,17 @@ def _create(thread: str, channel: str, channel_id: str) -> str:
 
 def _resume(thread: str, channel: str, channel_id: str):
     """
-    Reactivate the thread's last mirror in this channel, if it can be continued,
-    and return its row: it has a Slack thread and no recorded error. A mirror
-    stopped while failed keeps its error, so Stop then Send again starts afresh
+    Reactivate the thread's mirror that was stopped last in this channel, if it can
+    be continued, and return its row: it has a Slack thread and no recorded error. A
+    mirror stopped while failed keeps its error, so Stop then Send again starts afresh
     when a Slack thread is gone.
     """
     rows = frappe.get_all(
         MIRROR,
         filters={"gmail_thread": thread, "channel_id": channel_id, "status": "Stopped"},
         fields=["name", "channel_id", "thread_ts", "last_error"],
-        order_by="creation desc, name desc",
+        # The same order as the mirror a user is shown: what they see is what is continued
+        order_by=STOPPED_LAST_FIRST,
         limit=1,
     )
     if not rows or not rows[0].thread_ts or rows[0].last_error:

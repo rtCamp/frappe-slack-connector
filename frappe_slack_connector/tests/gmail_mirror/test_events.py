@@ -4,6 +4,7 @@ import frappe
 from frappe.tests import IntegrationTestCase
 
 from frappe_slack_connector.gmail_mirror import MIRROR
+from frappe_slack_connector.gmail_mirror.api import get_status
 from frappe_slack_connector.tests.gmail_mirror import (
     add_test_email,
     make_test_mirror,
@@ -176,6 +177,21 @@ class TestOnThreadRename(_HookTestCase):
         self.assertEqual(frappe.db.get_value(MIRROR, other.name, "gmail_thread"), "fsc-rename-bystander")
         self.log.assert_not_called()
 
+    def test_a_rename_does_not_change_which_mirror_was_stopped_last(self):
+        """The mirror shown for a thread is the one stopped last; following a rename is not a stop."""
+        thread = make_test_thread("fsc-rename-order-old")
+        stopped_last = make_test_mirror(thread.name, status="Stopped", thread_ts="9.1")
+        created_last = make_test_mirror(thread.name, status="Stopped", channel_name="other-fsc")
+        frappe.db.set_value(MIRROR, created_last.name, "modified", "2026-01-01 10:00:00", update_modified=False)
+        frappe.db.set_value(MIRROR, stopped_last.name, "modified", "2026-01-02 10:00:00", update_modified=False)
+        frappe.rename_doc("Gmail Thread", thread.name, "fsc-rename-order-new", force=True, rebuild_search=False)
+        self.assertEqual(
+            [str(frappe.db.get_value(MIRROR, m.name, "modified")) for m in (created_last, stopped_last)],
+            ["2026-01-01 10:00:00", "2026-01-02 10:00:00"],
+        )
+        self.assertEqual(get_status("fsc-rename-order-new")["mirror"]["name"], stopped_last.name)
+        self.log.assert_not_called()
+
     def test_new_emails_of_a_renamed_thread_still_reach_its_mirror(self):
         thread = make_test_thread("fsc-rename-flow")
         mirror = make_test_mirror(thread.name)
@@ -201,6 +217,18 @@ class TestOnThreadRename(_HookTestCase):
             (target.name, "Stopped", "boom"),
         )
         self.assertEqual(frappe.db.get_value(MIRROR, kept.name, ["gmail_thread", "status"]), (target.name, "Active"))
+
+    def test_a_mirror_stopped_by_a_merge_is_the_one_stopped_last(self):
+        """The merge stops the merged thread's live mirror, so that is the mirror shown for the thread it joins."""
+        merged = make_test_thread("fsc-merge-order-from")
+        target = make_test_thread("fsc-merge-order-into")
+        live = make_test_mirror(merged.name, thread_ts="9.1")
+        stopped_before = make_test_mirror(target.name, status="Stopped", channel_name="other-fsc")
+        frappe.db.set_value(MIRROR, live.name, "modified", "2026-01-01 10:00:00", update_modified=False)
+        frappe.db.set_value(MIRROR, stopped_before.name, "modified", "2026-01-02 10:00:00", update_modified=False)
+        frappe.rename_doc("Gmail Thread", merged.name, target.name, merge=True, force=True, rebuild_search=False)
+        self.assertEqual(get_status(target.name)["mirror"]["name"], live.name)
+        self.assertEqual(str(frappe.db.get_value(MIRROR, stopped_before.name, "modified")), "2026-01-02 10:00:00")
 
     def test_a_failure_does_not_break_the_rename(self):
         thread = make_test_thread("fsc-rename-broken")

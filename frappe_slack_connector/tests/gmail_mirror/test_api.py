@@ -210,6 +210,22 @@ class TestSendAgain(_ApiTestCase):
         self.assertIn("resumed", note["text"])
         self.enqueue_post.assert_called_once_with(mirror.name)
 
+    def test_send_again_resumes_the_mirror_that_is_shown(self):
+        """
+        After two threads are merged, one channel can hold two stopped mirrors where the
+        one made first was stopped last. Send again continues that one, the one the user is shown.
+        """
+        thread = make_test_thread("fsc-api-resume-shown")
+        stopped_last = make_test_mirror(thread.name, status="Stopped", thread_ts="7.1")
+        created_last = make_test_mirror(thread.name, status="Stopped", thread_ts="7.2")
+        frappe.db.set_value(MIRROR, created_last.name, "modified", "2026-01-01 10:00:00", update_modified=False)
+        frappe.db.set_value(MIRROR, stopped_last.name, "modified", "2026-01-02 10:00:00", update_modified=False)
+        self.assertEqual(get_status(thread.name)["mirror"]["name"], stopped_last.name)
+        self.assertEqual(start(thread.name, CHANNEL), stopped_last.name)
+        self.assertEqual(frappe.db.get_value(MIRROR, stopped_last.name, "status"), "Active")
+        self.assertEqual(frappe.db.get_value(MIRROR, created_last.name, "status"), "Stopped")
+        self.assertEqual(self.client.chat_postMessage.call_args.kwargs["thread_ts"], "7.1")
+
     def test_resume_survives_a_failed_note(self):
         thread = make_test_thread("fsc-api-resume-note")
         mirror = make_test_mirror(thread.name, status="Stopped", thread_ts="7.1")
@@ -399,6 +415,30 @@ class TestGetStatus(_ApiTestCase):
                 "permalink": None,
             },
         )
+
+    def test_reports_the_mirror_stopped_last_not_the_one_created_last(self):
+        """Sent to one channel, then to another, then back to the first: the mirror just stopped is the one shown."""
+        thread = make_test_thread("fsc-api-status-order")
+        make_test_slack_channel(channel_id="C0FSC0009", channel_name="other-fsc")
+        first = make_test_mirror(thread.name, thread_ts="7.1")
+        stop(thread.name)
+        second = start(thread.name, "other-fsc")
+        stop(thread.name)
+        self.assertEqual(get_status(thread.name)["mirror"]["name"], second)
+        self.assertEqual(start(thread.name, CHANNEL), first.name)
+        stop(thread.name)
+        shown = get_status(thread.name)["mirror"]
+        self.assertEqual((shown["name"], shown["status"], shown["channel_name"]), (first.name, "Stopped", CHANNEL))
+        self.assertEqual(find_thread("fsc-api-status-order")["mirror"]["name"], first.name)
+
+    def test_mirrors_stopped_at_the_same_moment_show_the_one_created_last(self):
+        thread = make_test_thread("fsc-api-status-tie")
+        make_test_mirror(thread.name, status="Stopped")
+        created_last = make_test_mirror(thread.name, status="Stopped", channel_name="other-fsc")
+        frappe.db.set_value(
+            MIRROR, {"gmail_thread": thread.name}, "modified", "2026-01-01 10:00:00", update_modified=False
+        )
+        self.assertEqual(get_status(thread.name)["mirror"]["name"], created_last.name)
 
     def test_reports_the_link_to_the_slack_thread_once_the_job_has_noted_it(self):
         thread = make_test_thread("fsc-api-status-link")

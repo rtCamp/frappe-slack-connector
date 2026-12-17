@@ -44,7 +44,8 @@ def on_thread_rename(doc, method, old: str, new: str, merge: bool) -> None:
     try:
         if merge:
             frappe.db.set_value(MIRROR, {"gmail_thread": old, "status": ["in", LIVE_STATUSES]}, "status", "Stopped")
-        frappe.db.set_value(MIRROR, {"gmail_thread": old}, "gmail_thread", new)
+        # "modified" stays: it tells which of a thread's stopped mirrors was stopped last
+        frappe.db.set_value(MIRROR, {"gmail_thread": old}, "gmail_thread", new, update_modified=False)
     except Exception as exc:
         generate_error_log(
             "Gmail thread mirror: could not follow a renamed email thread", message=f"{old} to {new}", exception=exc
